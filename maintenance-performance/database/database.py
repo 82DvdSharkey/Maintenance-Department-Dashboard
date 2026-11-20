@@ -87,6 +87,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
                     "event_description": "EventDescription",
                     "technician": "TechName",
                     "call_type": "CallType",
+                    "focus_factory": "FocusFactory",
                     "call_time": "CallTime",
                     "call_duration_seconds": "RawCallDuration",
                     "ack_duration_seconds": "RawAckDuration",

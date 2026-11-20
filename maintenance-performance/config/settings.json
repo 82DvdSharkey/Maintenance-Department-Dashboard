@@ -20,7 +20,10 @@
   "daily_sources": {
     "FA": {
       "fiix": {
-        "directory": "G:\\Maintenance\\$_Metrics\\Daily Data\\Fiix\\2026\\November"
+        "directory": "G:\\Maintenance\\$_Metrics\\Daily Data\\Fiix\\2026\\November",
+        "ff_groups": [
+          "FA"
+        ]
       },
       "fld": {
         "directory": "G:\\Maintenance\\$_Metrics\\Daily Data\\FLD\\2026\\November",
@@ -64,6 +67,9 @@
         "patterns": [
           "*.xlsx"
         ],
+        "focus_factories": [
+          "DAS1"
+        ],
         "line_names": [
           "high_line",
           "cvpm",
@@ -84,7 +90,11 @@
     },
     "SMT": {
       "fiix": {
-        "directory": "G:\\Maintenance\\$_Metrics\\Daily Data\\Fiix\\2026\\November"
+        "directory": "G:\\Maintenance\\$_Metrics\\Daily Data\\Fiix\\2026\\November",
+        "ff_groups": [
+          "SMT",
+          "POST SMT"
+        ]
       },
       "fld": {
         "directory": "G:\\Maintenance\\$_Metrics\\Daily Data\\FLD\\2026\\November",
@@ -125,6 +135,10 @@
         "directory": "G:\\Maintenance\\$_Metrics\\Daily Data\\Ignition\\2026\\November",
         "patterns": [
           "*.xlsx"
+        ],
+        "focus_factories": [
+          "SMT",
+          "Post-SMT"
         ],
         "line_names": [
           "smt_11",

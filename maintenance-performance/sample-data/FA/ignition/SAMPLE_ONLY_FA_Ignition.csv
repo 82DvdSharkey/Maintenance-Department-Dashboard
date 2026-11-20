@@ -1,2 +1,2 @@
-ID,IgnMachineName,EventDescription,TechName,CallType,CallTime,RawCallDuration,RawAckDuration,RawResponseDuration,RawRepairDuration
-SAMPLE-FA-CALL-001,Sample FA Line 1,Sample alarm description,Sample Technician A,Maintenance,11/20/2026 08:15,900,60,180,660
+ID,IgnMachineName,EventDescription,TechName,CallType,CallTime,RawCallDuration,RawAckDuration,RawResponseDuration,RawRepairDuration,FocusFactory
+SAMPLE-FA-CALL-001,Sample FA Line 1,Sample alarm description,Sample Technician A,Maintenance,11/20/2026 08:15,900,60,180,660,DAS1

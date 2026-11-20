@@ -369,10 +369,16 @@ def _source_coverage(history: pd.DataFrame, start: date, end: date) -> dict[str,
     coverage = {source: set() for source in ("fld", "fiix", "ignition")}
     if history.empty:
         return coverage
-    current = history[(history["status"] == "success") & history["report_date"].notna()]
+    current = history[history["status"] == "success"]
     for _, row in current.iterrows():
-        if row["source"] in coverage and start <= row["report_date"].date() <= end:
-            coverage[row["source"]].add(row["report_date"].date())
+        first = row.get("period_start") if pd.notna(row.get("period_start")) else row.get("report_date")
+        last = row.get("period_end") if pd.notna(row.get("period_end")) else row.get("report_date")
+        if row["source"] not in coverage or pd.isna(first) or pd.isna(last):
+            continue
+        day = max(first.date(), start)
+        while day <= min(last.date(), end):
+            coverage[row["source"]].add(day)
+            day += timedelta(days=1)
     return coverage
 
 

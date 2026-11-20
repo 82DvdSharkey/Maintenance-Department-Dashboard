@@ -19,6 +19,7 @@ from ingestion.daily_reports import (
     save_asset_mappings,
     save_daily_actions,
     _ignition_payload,
+    _fiix_payload,
     _fld_payload,
 )
 from pages.daily_dashboard import NO_MATCH, _asset_activity, _four_week_table
@@ -205,6 +206,31 @@ def test_ignition_counts_only_maintenance_calls(tmp_path):
     assert [call["call_id"] for call in calls] == ["1", "3"]
     assert all(call["call_type"] == "Maintenance" for call in calls)
     assert calls[0]["call_duration_min"] == 10.0
+
+
+def test_department_filters_keep_only_configured_fiix_groups_and_ignition_factories(tmp_path):
+    fiix = tmp_path / "Fiix.csv"
+    fiix.write_text(
+        "WO,FF Group,Parent Asset\n"
+        "1,FA,Line A\n"
+        "2,POST SMT,Line B\n"
+        "3,FACILITY,Line C\n",
+        encoding="utf-8",
+    )
+    ignition = tmp_path / "Ignition.csv"
+    ignition.write_text(
+        "ID,FocusFactory,CallType,CallTime\n"
+        "1,DAS1,Maintenance,2026-11-20 08:00\n"
+        "2,Post-SMT,Maintenance,2026-11-20 09:00\n"
+        "3,DAS1,Team Leader,2026-11-20 10:00\n",
+        encoding="utf-8",
+    )
+
+    fiix_orders, _ = _fiix_payload(fiix, {"columns": {"wo": "WO", "ff_group": "FF Group", "parent_asset": "Parent Asset"}, "ff_groups": ["SMT", "POST SMT"]})
+    ignition_calls, _ = _ignition_payload(ignition, {"columns": {"call_id": "ID", "focus_factory": "FocusFactory", "call_type": "CallType", "call_time": "CallTime"}, "focus_factories": ["DAS1"]}, "07:00")
+
+    assert [order["wo"] for order in fiix_orders] == ["2"]
+    assert [call["call_id"] for call in ignition_calls] == ["1"]
 
 
 def test_four_week_averages_use_valid_days_and_report_coverage():

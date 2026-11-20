@@ -1,2 +1,2 @@
-ID,IgnMachineName,EventDescription,TechName,CallType,CallTime,RawCallDuration,RawAckDuration,RawResponseDuration,RawRepairDuration
-SAMPLE-SMT-CALL-001,Sample SMT Line 1,Sample call description,Sample Technician C,Maintenance,11/20/2026 16:30,1200,90,240,870
+ID,IgnMachineName,EventDescription,TechName,CallType,CallTime,RawCallDuration,RawAckDuration,RawResponseDuration,RawRepairDuration,FocusFactory
+SAMPLE-SMT-CALL-001,Sample SMT Line 1,Sample call description,Sample Technician C,Maintenance,11/20/2026 16:30,1200,90,240,870,SMT

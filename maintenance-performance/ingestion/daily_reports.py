@@ -339,9 +339,18 @@ def _records_from_config(grid: list[list[Any]], columns: dict[str, str], require
     return _table_rows(grid, columns, required)
 
 
+def _match_key(value: Any) -> str:
+    return "".join(char for char in str(value or "").casefold() if char.isalnum())
+
+
+def _allowed_values(values: list[str] | None) -> set[str] | None:
+    return {_match_key(value) for value in values} if values else None
+
+
 def _fiix_payload(path: Path, config: dict) -> tuple[list[dict], date | None]:
     records = []
     columns = config.get("columns") or {}
+    allowed_groups = _allowed_values(config.get("ff_groups"))
     sheets = read_sheets(path, config.get("sheet") or None)
     has_header = False
     for _, grid in sheets:
@@ -349,6 +358,8 @@ def _fiix_payload(path: Path, config: dict) -> tuple[list[dict], date | None]:
         for row in _records_from_config(grid, columns, {"wo"}):
             wo = _identifier(row.get("wo"))
             if not wo:
+                continue
+            if allowed_groups is not None and _match_key(row.get("ff_group")) not in allowed_groups:
                 continue
             created = _datetime(row.get("date_created"))
             completed = _datetime(row.get("date_completed"))
@@ -391,6 +402,7 @@ def _ignition_payload(path: Path, config: dict, day_start: str) -> tuple[list[di
     records = []
     columns = config.get("columns") or {}
     required = {"call_time", "call_type"}
+    allowed_factories = _allowed_values(config.get("focus_factories"))
     sheets = read_sheets(path, config.get("sheet") or None)
     has_header = False
     for _, grid in sheets:
@@ -398,6 +410,8 @@ def _ignition_payload(path: Path, config: dict, day_start: str) -> tuple[list[di
         for row in _records_from_config(grid, columns, required):
             call_type = _clean(row.get("call_type"))
             if not call_type or call_type.casefold() != "maintenance":
+                continue
+            if allowed_factories is not None and _match_key(row.get("focus_factory")) not in allowed_factories:
                 continue
             timestamp = _datetime(row.get("call_time"))
             if not timestamp:
