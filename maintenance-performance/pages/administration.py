@@ -359,6 +359,10 @@ def _daily_sources(ctx) -> None:
                     for line in line_names.get("line_name", []) if line not in known
                 ]
                 mapping_rows = pd.concat([mappings, pd.DataFrame(missing)], ignore_index=True)
+                if missing:
+                    st.warning(f"{len(missing)} FLD line(s) in the reports have no parent asset yet: "
+                               + ", ".join(row["fld_line_name"] for row in missing)
+                               + ". Assign a parent asset and save.")
                 if mapping_rows.empty:
                     mapping_rows = pd.DataFrame(columns=[
                         "mapping_id", "fld_line_name", "parent_asset", "aliases", "included",
@@ -416,8 +420,12 @@ def _daily_sources(ctx) -> None:
                     outcomes = [result for result in refresh_daily_sources(ctx.engine, ctx.settings)
                                 if result["department"] == department]
                     failures = [result for result in outcomes if result["status"] == "failed"]
-                    _flash(f"Processed {len(outcomes)} {department} daily source file(s); "
-                           f"{len(failures)} failed.")
+                    new_lines = sorted({line for result in outcomes for line in result.get("new_lines", [])})
+                    message = (f"Processed {len(outcomes)} {department} daily source file(s); "
+                               f"{len(failures)} failed.")
+                    if new_lines:
+                        message += f" New FLD line(s) need a parent asset: {', '.join(new_lines)}."
+                    _flash(message)
 
 
 NO_SHIFT = "(Not assigned)"

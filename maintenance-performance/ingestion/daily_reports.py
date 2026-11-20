@@ -558,6 +558,16 @@ def _record_source_directory_available(engine: Engine, department: str, source: 
     bump_data_version(engine)
 
 
+def _unmapped_fld_lines(engine: Engine, department: str, rows: list[dict[str, Any]]) -> list[str]:
+    lines = {row["line_name"] for row in rows if row.get("line_name")}
+    if not lines:
+        return []
+    with engine.connect() as conn:
+        mapped = set(conn.execute(select(DailyAssetMapping.fld_line_name).where(
+            DailyAssetMapping.department == department)).scalars())
+    return sorted(lines - mapped)
+
+
 def import_daily_file(
     engine: Engine,
     department: str,
@@ -595,6 +605,10 @@ def import_daily_file(
         else:
             raise ValidationError(f"Unsupported daily source: {source}")
         _verify_identity(path, (file_hash, file_size, modified))
+
+        new_lines: list[str] = []
+        if source == "fld":
+            new_lines = _unmapped_fld_lines(engine, department, payload["metrics"] + payload["downtime"])
 
         record_dates = []
         if source == "fld":
@@ -636,6 +650,8 @@ def import_daily_file(
                 period_end=period_end,
                 row_count=sum(len(rows) for rows in payload.values()),
                 status="success",
+                warnings=(f"New FLD line(s) need a parent asset mapping: {', '.join(new_lines)}"
+                          if new_lines else None),
             )).inserted_primary_key[0]
             for model in child_models:
                 rows = payload.get({DailyFLDMetric: "metrics", DailyFLDDowntime: "downtime",
@@ -682,7 +698,7 @@ def import_daily_file(
         bump_data_version(engine)
         return {
             "source": source, "department": department, "filename": path.name, "status": "success",
-            "rows": sum(len(rows) for rows in payload.values()),
+            "rows": sum(len(rows) for rows in payload.values()), "new_lines": new_lines,
         }
     except Exception as exc:
         with engine.begin() as conn:

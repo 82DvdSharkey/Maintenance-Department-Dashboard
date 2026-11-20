@@ -223,7 +223,21 @@ def test_reimport_replaces_corrected_rows_and_keeps_action_history(tmp_path):
     assert metrics["availability_pct"].tolist() == [72.0]
 
 
-def test_asset_mapping_supports_multiple_parent_assets_and_aliases():
+def test_fld_import_reports_lines_without_asset_mapping(tmp_path):
+    engine = create_db_engine(":memory:")
+    init_db(engine)
+    config = _settings()["daily_sources"]["FA"]["fld"]
+
+    first = import_daily_file(engine, "FA", "fld", _fld_csv(tmp_path / "FLD_2026-11-20.csv", "85%"),
+                              config, _settings(), settle_seconds=0)
+    assert first["new_lines"] == ["Line A"]
+
+    save_asset_mappings(engine, "FA", [{"fld_line_name": "Line A", "parent_asset": "Press 1"}])
+    second = import_daily_file(engine, "FA", "fld",
+                               _fld_csv(tmp_path / "FLD_2026-11-21.csv", "86%", line="Line A"),
+                               config, _settings(), settle_seconds=0)
+    assert second["new_lines"] == []
+
     engine = create_db_engine(":memory:")
     init_db(engine)
     save_asset_mappings(engine, "FA", [
