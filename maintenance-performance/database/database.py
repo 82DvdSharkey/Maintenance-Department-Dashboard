@@ -19,9 +19,9 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SETTINGS_PATH = PROJECT_ROOT / "config" / "settings.json"
 
 DEFAULT_SETTINGS: dict[str, Any] = {
-    "fiix_source_dir": r"G:\Maintenance\$_Metrics\Fiix\Weekly Reports",
-    "ignition_source_dir": r"G:\Maintenance\$_Metrics\IGN Call Data",
-    "dayforce_source_dir": r"G:\Maintenance\$_Metrics\Dayforce Data",
+    "fiix_source_dir": "",
+    "ignition_source_dir": "",
+    "dayforce_source_dir": "",
     "fiix_file_patterns": ["*/*.csv"],
     "ignition_file_patterns": ["*/*.xlsx", "*/*.xls"],
     "dayforce_file_patterns": ["*.xlsx", "*/*.xlsx"],
@@ -29,7 +29,74 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "database_path": "data/maintenance_metrics.db",
     "week_start_offset_hours": 1,
     "department_name": "Maintenance Department",
-    "bootstrap_admin_email": "David.Sharkey@Magna.Com",
+    "bootstrap_admin_email": "",
+    "daily_sources": {
+        department: {
+            "fld": {
+                "directory": "",
+                "patterns": ["*.xlsx", "*.xls", "*.csv"],
+                "sheet": "FLD Daily Report, Daily Performance",
+                "report_date_column": "Report Date",
+                "metrics_columns": {
+                    "line_name": "Line Name",
+                    "shift": "Shift",
+                    "availability": "Availability",
+                    "planned_hours": "Planned Operating Hours",
+                    "downtime_hours": "Unplanned Downtime",
+                    "oee": "OEE",
+                    "performance": "Performance",
+                    "ftt": "FTT",
+                    "report_date": "Report Date",
+                },
+                "downtime_columns": {
+                    "line_name": "Line Name",
+                    "shift": "Shift",
+                    "station": "Station",
+                    "category": "Downtime Category",
+                    "duration_hours": "Duration (Hours)",
+                    "report_date": "Report Date",
+                },
+            },
+            "fiix": {
+                "directory": "",
+                "patterns": ["*.xlsx", "*.xls", "*.csv"],
+                "sheet": "",
+                "columns": {
+                    "wo": "WO",
+                    "wo_type": "WO Type",
+                    "ff_group": "FF Group",
+                    "tl": "TL",
+                    "parent_asset": "Parent Asset",
+                    "sub_asset": "Asset",
+                    "task_description": "Task Description",
+                    "completion_notes": "Task Notes Completion",
+                    "technician": "Completed By",
+                    "time_spent": "Time Spent",
+                    "date_created": "Date Created",
+                    "date_completed": "Date Completed",
+                    "status": "Status",
+                },
+            },
+            "ignition": {
+                "directory": "",
+                "patterns": ["*.xlsx", "*.xls", "*.csv"],
+                "sheet": "Dataset 1",
+                "columns": {
+                    "call_id": "ID",
+                    "line_name": "IgnMachineName",
+                    "event_description": "EventDescription",
+                    "technician": "TechName",
+                    "call_type": "CallType",
+                    "call_time": "CallTime",
+                    "call_duration_seconds": "RawCallDuration",
+                    "ack_duration_seconds": "RawAckDuration",
+                    "response_duration_seconds": "RawResponseDuration",
+                    "repair_duration_seconds": "RawRepairDuration",
+                },
+            },
+        }
+        for department in ("FA", "SMT")
+    },
 }
 
 DEFAULT_SHIFTS = ["1st Shift", "2nd Shift", "3rd Shift", "Weekend"]
@@ -98,7 +165,21 @@ DEFAULT_APP_SETTINGS: dict[str, Any] = {
     # Single-WO Time Spent above this is treated as a data error (e.g. elapsed time) and left out of labor hours.
     "max_time_spent_hours_per_wo": 24.0,
     "trend_weeks": 12,
-    "auto_refresh_minutes": 60,
+    "auto_refresh_minutes": 15,
+    "daily_shift_windows": {
+        "FA": {"1st": ["07:00", "15:00"], "2nd": ["15:00", "23:00"], "3rd": ["23:00", "07:00"]},
+        "SMT": {"1st": ["07:00", "15:00"], "2nd": ["15:00", "23:00"], "3rd": ["23:00", "07:00"]},
+    },
+    "daily_reporting_day_start": {"FA": "07:00", "SMT": "07:00"},
+    "daily_availability_target": {"FA": 80.0, "SMT": 80.0},
+    "daily_availability_green": {"FA": 88.5, "SMT": 88.5},
+    "daily_availability_colors": {
+        "FA": {"red": "#dc2626", "yellow": "#f59e0b", "green": "#16a34a"},
+        "SMT": {"red": "#dc2626", "yellow": "#f59e0b", "green": "#16a34a"},
+    },
+    "daily_downtime_top_n": {"FA": 4, "SMT": 4},
+    "daily_reactive_prefixes": ["Reactive"],
+    "daily_pm_terms": ["PM", "Prevent"],
     "pm_areas": ["Final Assembly", "SMT"],
     # Shift Performance area filters: label -> text matched (case-insensitive) in the technician Crew column.
     "crew_areas": {"Final Assembly": "Final Assembly", "SMT": "SMT", "Tester Tech": "Test"},
@@ -115,7 +196,22 @@ DEFAULT_APP_SETTINGS: dict[str, Any] = {
 def load_settings(path: Path = SETTINGS_PATH) -> dict[str, Any]:
     settings = dict(DEFAULT_SETTINGS)
     if path.exists():
-        settings.update(json.loads(path.read_text(encoding="utf-8")))
+        persisted = json.loads(path.read_text(encoding="utf-8"))
+        configured_sources = persisted.get("daily_sources")
+        if configured_sources is not None:
+            merged_sources = {
+                department: {
+                    source: dict(source_config)
+                    for source, source_config in department_config.items()
+                }
+                for department, department_config in settings["daily_sources"].items()
+            }
+            for department, department_config in configured_sources.items():
+                target_department = merged_sources.setdefault(department, {})
+                for source, source_config in department_config.items():
+                    target_department.setdefault(source, {}).update(source_config)
+            persisted["daily_sources"] = merged_sources
+        settings.update(persisted)
     return settings
 
 
@@ -151,7 +247,23 @@ def init_db(engine: Engine) -> None:
     _add_missing_columns(engine)
     _add_missing_indexes(engine)
     seed_defaults(engine)
+    _migrate_background_scan_default(engine)
     _migrate_dayforce_clock_in_weeks(engine)
+
+
+def _migrate_background_scan_default(engine: Engine) -> None:
+    marker = "migration_background_scan_default_15_minutes_v1"
+    with engine.begin() as conn:
+        if conn.execute(select(AppSetting.key).where(AppSetting.key == marker)).first():
+            return
+        row = conn.execute(select(AppSetting.value).where(AppSetting.key == "auto_refresh_minutes")).first()
+        if row and row[0] and json.loads(row[0]) == 60:
+            conn.execute(
+                sqlite_insert(AppSetting)
+                .values(key="auto_refresh_minutes", value=json.dumps(15))
+                .on_conflict_do_update(index_elements=["key"], set_={"value": json.dumps(15)})
+            )
+        conn.execute(sqlite_insert(AppSetting).values(key=marker, value=json.dumps(True)))
 
 
 def _migrate_dayforce_clock_in_weeks(engine: Engine) -> None:

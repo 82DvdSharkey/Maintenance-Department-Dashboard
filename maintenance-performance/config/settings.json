@@ -1,7 +1,7 @@
 {
-  "fiix_source_dir": "G:\\Maintenance\\$_Metrics\\Fiix\\Weekly Reports",
-  "ignition_source_dir": "G:\\Maintenance\\$_Metrics\\IGN Call Data",
-  "dayforce_source_dir": "G:\\Maintenance\\$_Metrics\\Dayforce Data",
+  "fiix_source_dir": "",
+  "ignition_source_dir": "",
+  "dayforce_source_dir": "",
   "dayforce_file_patterns": [
     "*.xlsx",
     "*/*.xlsx"
@@ -16,5 +16,131 @@
   "ignition_sheet_name": "Dataset 1",
   "database_path": "data/maintenance_metrics.db",
   "week_start_offset_hours": 1.0,
-  "department_name": "Final Assembly Maintenance"
+  "department_name": "Final Assembly Maintenance",
+  "daily_sources": {
+    "FA": {
+      "fiix": {
+        "directory": "G:\\Maintenance\\$_Metrics\\Daily Data\\Fiix\\2026\\November"
+      },
+      "fld": {
+        "directory": "G:\\Maintenance\\$_Metrics\\Daily Data\\FLD\\2026\\November",
+        "patterns": [
+          "Availability\\*.xlsx",
+          "DT\\*.xlsx"
+        ],
+        "sheet": "",
+        "metrics_columns": {
+          "line_name": "line name",
+          "availability": "Availability",
+          "oee": "OEE",
+          "performance": "Performance",
+          "ftt": "FTT"
+        },
+        "downtime_columns": {
+          "line_name": "line_name",
+          "station": "station_id",
+          "category": "category",
+          "duration_hours": "Duration(hr)"
+        },
+        "line_names": [
+          "high_line",
+          "cvpm",
+          "vpm",
+          "u5",
+          "u7",
+          "ultra_2",
+          "u9",
+          "ultra_1",
+          "hydra_2",
+          "ultra_3",
+          "ultra_4",
+          "ultra_5",
+          "fcm_2",
+          "u1"
+        ]
+      },
+      "ignition": {
+        "directory": "G:\\Maintenance\\$_Metrics\\Daily Data\\Ignition\\2026\\November",
+        "patterns": [
+          "*.xlsx"
+        ],
+        "line_names": [
+          "high_line",
+          "cvpm",
+          "vpm",
+          "u5",
+          "u7",
+          "ultra_2",
+          "u9",
+          "ultra_1",
+          "hydra_2",
+          "ultra_3",
+          "ultra_4",
+          "ultra_5",
+          "fcm_2",
+          "u1"
+        ]
+      }
+    },
+    "SMT": {
+      "fiix": {
+        "directory": "G:\\Maintenance\\$_Metrics\\Daily Data\\Fiix\\2026\\November"
+      },
+      "fld": {
+        "directory": "G:\\Maintenance\\$_Metrics\\Daily Data\\FLD\\2026\\November",
+        "patterns": [
+          "Availability\\*.xlsx",
+          "DT\\*.xlsx"
+        ],
+        "sheet": "",
+        "metrics_columns": {
+          "line_name": "line name",
+          "availability": "Availability",
+          "oee": "OEE",
+          "performance": "Performance",
+          "ftt": "FTT"
+        },
+        "downtime_columns": {
+          "line_name": "line_name",
+          "station": "station_id",
+          "category": "category",
+          "duration_hours": "Duration(hr)"
+        },
+        "line_names": [
+          "smt_11",
+          "smt_2",
+          "smt_9",
+          "smt_6",
+          "smt_10",
+          "smt_5",
+          "smt_3",
+          "router_4",
+          "smt_7",
+          "conformal_coat_3",
+          "conformal_coat_2",
+          "underfill"
+        ]
+      },
+      "ignition": {
+        "directory": "G:\\Maintenance\\$_Metrics\\Daily Data\\Ignition\\2026\\November",
+        "patterns": [
+          "*.xlsx"
+        ],
+        "line_names": [
+          "smt_11",
+          "smt_2",
+          "smt_9",
+          "smt_6",
+          "smt_10",
+          "smt_5",
+          "smt_3",
+          "router_4",
+          "smt_7",
+          "conformal_coat_3",
+          "conformal_coat_2",
+          "underfill"
+        ]
+      }
+    }
+  }
 }

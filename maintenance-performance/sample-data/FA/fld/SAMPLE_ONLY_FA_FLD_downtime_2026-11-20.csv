@@ -1,0 +1,3 @@
+Report Date,line_name,Shift,station_id,category,Duration(hr)
+2026-11-20,Sample FA Line 1,1st,Sample Station A,Sample sensor stop,1.4
+2026-11-20,Sample FA Line 2,1st,Sample Station B,Sample jam,0.3

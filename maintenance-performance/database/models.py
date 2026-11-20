@@ -102,6 +102,166 @@ class FileImportHistory(Base):
     __table_args__ = (Index("ix_import_file_identity", "filename", "file_size", "file_modified"),)
 
 
+class DailySourceImport(Base):
+    __tablename__ = "daily_source_imports"
+
+    import_id = Column(Integer, primary_key=True, autoincrement=True)
+    source = Column(String, nullable=False)
+    department = Column(String, nullable=False)
+    filename = Column(String, nullable=False)
+    full_path = Column(String, nullable=False)
+    file_hash = Column(String)
+    file_size = Column(Integer)
+    file_modified = Column(DateTime)
+    imported_at = Column(DateTime, nullable=False)
+    report_date = Column(Date)
+    period_start = Column(Date)
+    period_end = Column(Date)
+    row_count = Column(Integer, nullable=False, default=0)
+    status = Column(String, nullable=False)
+    warnings = Column(Text)
+
+    __table_args__ = (
+        Index("ix_daily_import_source_date", "source", "department", "report_date"),
+        Index("ix_daily_import_path_hash", "full_path", "file_hash", "status"),
+    )
+
+
+class DailyFLDMetric(Base):
+    __tablename__ = "daily_fld_metrics"
+
+    record_id = Column(Integer, primary_key=True, autoincrement=True)
+    import_id = Column(Integer, ForeignKey("daily_source_imports.import_id"), nullable=False)
+    department = Column(String, nullable=False)
+    report_date = Column(Date, nullable=False)
+    line_name = Column(String, nullable=False)
+    shift = Column(String)
+    availability_pct = Column(Float)
+    planned_hours = Column(Float)
+    unplanned_downtime_hours = Column(Float)
+    oee_pct = Column(Float)
+    performance_pct = Column(Float)
+    fld_ftt_pct = Column(Float)
+
+    __table_args__ = (Index("ix_daily_fld_department_date", "department", "report_date"),)
+
+
+class DailyFLDDowntime(Base):
+    __tablename__ = "daily_fld_downtime"
+
+    record_id = Column(Integer, primary_key=True, autoincrement=True)
+    import_id = Column(Integer, ForeignKey("daily_source_imports.import_id"), nullable=False)
+    department = Column(String, nullable=False)
+    report_date = Column(Date, nullable=False)
+    line_name = Column(String, nullable=False)
+    shift = Column(String)
+    station = Column(String)
+    category = Column(String)
+    duration_hours = Column(Float)
+
+    __table_args__ = (Index("ix_daily_fld_downtime_department_date", "department", "report_date"),)
+
+
+class DailyWorkOrder(Base):
+    __tablename__ = "daily_work_orders"
+
+    record_id = Column(Integer, primary_key=True, autoincrement=True)
+    import_id = Column(Integer, ForeignKey("daily_source_imports.import_id"), nullable=False)
+    department = Column(String, nullable=False)
+    wo = Column(String, nullable=False)
+    wo_type = Column(String)
+    ff_group = Column(String)
+    tl = Column(String)
+    parent_asset = Column(String)
+    sub_asset = Column(String)
+    task_description = Column(Text)
+    completion_notes = Column(Text)
+    technician = Column(String)
+    time_spent_hours = Column(Float)
+    date_created = Column(DateTime)
+    date_completed = Column(DateTime)
+    status = Column(String)
+    row_fingerprint = Column(String, nullable=False)
+    row_identity = Column(String, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("department", "row_identity", name="uq_daily_wo_labor_detail"),
+        Index("ix_daily_wo_dept_completed", "department", "date_completed"),
+        Index("ix_daily_wo_parent", "department", "parent_asset"),
+    )
+
+
+class DailyIgnitionCall(Base):
+    __tablename__ = "daily_ignition_calls"
+
+    record_id = Column(Integer, primary_key=True, autoincrement=True)
+    import_id = Column(Integer, ForeignKey("daily_source_imports.import_id"), nullable=False)
+    department = Column(String, nullable=False)
+    call_id = Column(String)
+    line_name = Column(String)
+    event_description = Column(Text)
+    technician = Column(String)
+    call_type = Column(String)
+    call_time = Column(DateTime)
+    call_duration_min = Column(Float)
+    ack_duration_min = Column(Float)
+    response_duration_min = Column(Float)
+    repair_duration_min = Column(Float)
+    row_fingerprint = Column(String, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("department", "row_fingerprint", name="uq_daily_ignition_export_row"),
+        UniqueConstraint("department", "call_id", name="uq_daily_ignition_call_id"),
+        Index("ix_daily_ign_dept_time", "department", "call_time"),
+    )
+
+
+class DailyAssetMapping(Base):
+    __tablename__ = "daily_asset_mappings"
+
+    mapping_id = Column(Integer, primary_key=True, autoincrement=True)
+    department = Column(String, nullable=False)
+    fld_line_name = Column(String, nullable=False)
+    parent_asset = Column(String, nullable=False)
+    aliases = Column(Text)
+    included = Column(Boolean, nullable=False, default=True)
+
+    __table_args__ = (
+        UniqueConstraint("department", "fld_line_name", "parent_asset", name="uq_daily_asset_mapping"),
+        Index("ix_daily_asset_mapping_department", "department"),
+    )
+
+
+class DailyAction(Base):
+    __tablename__ = "daily_actions"
+
+    action_id = Column(Integer, primary_key=True, autoincrement=True)
+    department = Column(String, nullable=False)
+    report_date = Column(Date, nullable=False)
+    parent_asset = Column(String, nullable=False)
+    action = Column(Text)
+    owner = Column(String)
+    due_date = Column(Date)
+    status = Column(String, nullable=False, default="Open")
+    follow_up_notes = Column(Text)
+    created_at = Column(DateTime, nullable=False)
+    updated_at = Column(DateTime, nullable=False)
+
+    __table_args__ = (Index("ix_daily_action_department_date", "department", "report_date"),)
+
+
+class DailyActionHistory(Base):
+    __tablename__ = "daily_action_history"
+
+    history_id = Column(Integer, primary_key=True, autoincrement=True)
+    action_id = Column(Integer, ForeignKey("daily_actions.action_id"), nullable=False)
+    saved_at = Column(DateTime, nullable=False)
+    before_json = Column(Text)
+    after_json = Column(Text, nullable=False)
+
+    __table_args__ = (Index("ix_daily_action_history_action", "action_id", "saved_at"),)
+
+
 class FiixWorkOrder(Base):
     __tablename__ = "fiix_work_orders"
 

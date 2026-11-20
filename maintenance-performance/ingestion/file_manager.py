@@ -71,8 +71,11 @@ def _sort_key(path: Path):
 
 
 def scan_source_files(spec: SourceSpec, settings: dict) -> list[Path]:
-    root = Path(settings.get(spec.dir_setting) or "")
-    if not str(root) or not root.exists():
+    directory = str(settings.get(spec.dir_setting) or "").strip()
+    if not directory:
+        return []
+    root = Path(directory)
+    if not root.exists():
         return []
     files: set[Path] = set()
     for pattern in settings.get(spec.patterns_setting) or []:

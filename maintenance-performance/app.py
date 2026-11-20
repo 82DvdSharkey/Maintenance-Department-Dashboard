@@ -8,6 +8,7 @@ import streamlit as st
 
 from database import repository as repo
 from database.database import get_data_version, load_settings, resolve_db_path
+from ingestion.daily_reports import refresh_daily_sources
 from ingestion.file_manager import refresh_weekly_data
 from kpi.dataset import apply_filters
 from pages import (
@@ -18,10 +19,11 @@ from pages import (
     fiix_dashboard,
     ftf_dashboard,
     ignition_dashboard,
+    daily_dashboard,
     shift_dashboard,
     technician_dashboard,
 )
-from ui.auto_refresh import auto_refresh
+from ui.auto_refresh import auto_refresh, ensure_background_importer
 from ui.access_control import allowed_pages, auth_is_configured, identity_email
 from ui.context import DashboardContext, get_engine, kpi_targets_dict, load_base, render_global_filters
 from ui.export_view import build_export
@@ -33,7 +35,8 @@ AUTHENTICATION_ENABLED = False
 settings = load_settings()
 db_path = str(resolve_db_path(settings))
 engine = get_engine(db_path)
-repo.ensure_bootstrap_administrator(engine, settings.get("bootstrap_admin_email", ""), "David Sharkey")
+repo.ensure_bootstrap_administrator(engine, settings.get("bootstrap_admin_email", ""))
+ensure_background_importer(engine)
 
 
 def _auth_setup_page() -> None:
@@ -83,13 +86,15 @@ def run_refresh() -> None:
 
     outcomes = refresh_weekly_data(engine, settings, progress)
     bar.empty()
-    ok = sum(o.status == "success" for o in outcomes)
-    failed = [o for o in outcomes if o.status == "failed"]
-    inserted = sum(o.inserted for o in outcomes)
+    daily_outcomes = refresh_daily_sources(engine, settings)
+    ok = sum(o.status == "success" for o in outcomes) + sum(o.get("status") == "success" for o in daily_outcomes)
+    failed = [o for o in outcomes if o.status == "failed"] + [
+        o for o in daily_outcomes if o.get("status") == "failed"]
+    inserted = sum(o.inserted for o in outcomes) + sum(o.get("rows", 0) for o in daily_outcomes)
     st.session_state["refresh_message"] = (
-        f"Imported {ok} new file(s), {inserted:,} new records."
+        f"Imported {ok} file(s), {inserted:,} records."
         + (f" {len(failed)} file(s) failed — see Data Quality." if failed else "")
-        if outcomes else "No new files found."
+        if outcomes or daily_outcomes else "No new files found."
     )
     st.session_state.pop("export_bytes", None)
 
@@ -106,7 +111,7 @@ with st.sidebar:
     if not is_admin:
         st.caption("Read-only access")
     if is_admin:
-        if st.button("Refresh Weekly Data", icon=":material/sync:", type="primary", width="stretch"):
+        if st.button("Refresh Now", icon=":material/sync:", type="primary", width="stretch"):
             run_refresh()
         if msg := st.session_state.pop("refresh_message", None):
             st.success(msg)
@@ -153,6 +158,7 @@ def _page(module, title, icon, url, default=False):
 
 
 page_entries = [
+    ("daily", _page(daily_dashboard, "Daily Maintenance Dashboard", ":material/today:", "daily")),
     ("executive", _page(executive_dashboard, "Executive Dashboard", ":material/dashboard:", "executive", default=True)),
     ("technicians", _page(technician_dashboard, "Technician Performance", ":material/person:", "technicians")),
     ("shifts", _page(shift_dashboard, "Shift Performance", ":material/groups:", "shifts")),

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import sqlite3
+import json
+from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 
@@ -9,15 +11,19 @@ import pandas as pd
 import streamlit as st
 
 from database import repository as repo
+from database import daily_repository
 from database.database import (
+    PROJECT_ROOT,
     WO_CLASSIFICATIONS,
     bump_data_version,
     get_app_settings,
+    read_df,
     resolve_db_path,
     save_settings,
     set_app_setting,
 )
 from ingestion.file_manager import SOURCES, pending_files, rebuild_database, refresh_weekly_data, scan_source_files
+from ingestion.daily_reports import refresh_daily_sources, save_asset_mappings
 from kpi import data_quality as dq
 from ui.components import show_table
 from ui.page_password import protected_screen, render_password_settings
@@ -35,7 +41,8 @@ def render(ctx) -> None:
     if msg := st.session_state.pop("admin_message", None):
         st.success(msg)
     tabs = st.tabs(["Data Sources", "Technicians", "Name Mapping", "Shifts", "WO Types",
-                    "KPI Targets & Settings", "Import History", "Backup & Rebuild", "Technician Reports",
+                    "KPI Targets & Settings", "Import History", "Daily Sources & Mapping", "Backup & Rebuild",
+                    "Technician Reports",
                     "Administrative Users", "Password"])
     with tabs[0]:
         _sources(ctx)
@@ -56,12 +63,14 @@ def render(ctx) -> None:
                     "year": "Year", "calendar_week": "Data Week", "filename_week": "Filename Week",
                     "file_modified": "File Modified", "warnings": "Warnings", "full_path": "Path"})
     with tabs[7]:
-        _backup_rebuild(ctx)
+        _daily_sources(ctx)
     with tabs[8]:
-        render_technician_reports(ctx)
+        _backup_rebuild(ctx)
     with tabs[9]:
-        _administrative_users(ctx)
+        render_technician_reports(ctx)
     with tabs[10]:
+        _administrative_users(ctx)
+    with tabs[11]:
         render_password_settings(ctx)
 
 
@@ -113,7 +122,7 @@ def _sources(ctx) -> None:
                                  help="1 = week starts Sunday 23:00. Changing this requires Rebuild Database.")
         if st.form_submit_button("Save settings", type="primary"):
             for label, path in (("Fiix", fiix_dir), ("Ignition", ign_dir), ("Dayforce", df_dir)):
-                if not Path(path).exists():
+                if path.strip() and not Path(path).exists():
                     st.warning(f"{label} folder not found: {path} (saved anyway).")
             s.update(fiix_source_dir=fiix_dir.strip(), ignition_source_dir=ign_dir.strip(),
                      dayforce_source_dir=df_dir.strip(),
@@ -133,18 +142,282 @@ def _sources(ctx) -> None:
         total = len(scan_source_files(spec, ctx.settings))
         col.metric(f"{spec.label} files found", total, help=f"{len(pending[name])} not yet imported")
         col.caption(f"{len(pending[name])} new file(s) pending import")
-    if st.button("Refresh Weekly Data", icon=":material/sync:", key="admin_refresh"):
+    if st.button("Refresh Now", icon=":material/sync:", key="admin_refresh"):
         bar = st.progress(0.0)
         outcomes = refresh_weekly_data(ctx.engine, ctx.settings,
                                        lambda i, n, m: bar.progress(i / max(n, 1), text=f"{i}/{n} {m}"))
-        _flash(f"Processed {len(outcomes)} file(s); {sum(o.status == 'failed' for o in outcomes)} failed.")
+        daily = refresh_daily_sources(ctx.engine, ctx.settings)
+        failures = sum(o.status == "failed" for o in outcomes) + sum(
+            result.get("status") == "failed" for result in daily)
+        _flash(f"Processed {len(outcomes) + len(daily)} file(s); {failures} failed.")
 
     with st.form("auto_refresh_form"):
-        minutes = st.number_input("Automatic scan interval while the dashboard is open (minutes, 0 = off)", 0, 1440,
-                                  int(get_app_settings(ctx.engine).get("auto_refresh_minutes", 60)), 5)
+        minutes = st.number_input("Background import interval (minutes, 0 = off)", 0, 1440,
+                                  int(get_app_settings(ctx.engine).get("auto_refresh_minutes", 15)), 5,
+                                  help="Runs in the Streamlit server process and does not require an open browser.")
         if st.form_submit_button("Save interval"):
             set_app_setting(ctx.engine, "auto_refresh_minutes", int(minutes), bump=False)
-            _flash("Automatic scan interval saved." if minutes else "Automatic scanning turned off.")
+            _flash("Background import interval saved." if minutes else "Background importing turned off.")
+
+
+@protected_screen
+def _daily_sources(ctx) -> None:
+    st.subheader("Daily FLD, Fiix and Ignition sources")
+    st.caption(
+        "Configure each department independently. The server process reads the folders using its Windows account; "
+        "UNC paths are supported. No credentials are stored by this dashboard."
+    )
+    st.warning("Built-in sample data is synthetic and clearly marked. It must not be used for production reporting.")
+    use_sample = st.checkbox(
+        "Replace the configured daily source folders with built-in sample folders",
+        key="use_daily_sample_confirmation",
+    )
+    if st.button("Load built-in sample data", disabled=not use_sample, key="load_daily_sample"):
+        settings = deepcopy(ctx.settings)
+        mappings = {
+            "FA": [
+                {"fld_line_name": "Sample FA Line 1", "parent_asset": "Sample FA Press 1",
+                 "aliases": "Sample FA Line 1", "included": True},
+                {"fld_line_name": "Sample FA Line 2", "parent_asset": "Sample FA Press 2",
+                 "aliases": "Sample FA Line 2", "included": True},
+            ],
+            "SMT": [
+                {"fld_line_name": "Sample SMT Line 1", "parent_asset": "Sample SMT Printer 1",
+                 "aliases": "Sample SMT Line 1", "included": True},
+                {"fld_line_name": "Sample SMT Line 2", "parent_asset": "Sample SMT Printer 2",
+                 "aliases": "Sample SMT Line 2", "included": True},
+            ],
+        }
+        for department in ("FA", "SMT"):
+            for source in ("fld", "fiix", "ignition"):
+                settings["daily_sources"][department][source]["directory"] = str(
+                    PROJECT_ROOT / "sample-data" / department / source)
+                if source in {"fld", "ignition"}:
+                    settings["daily_sources"][department][source]["line_names"] = [
+                        mapping["fld_line_name"] for mapping in mappings[department]
+                    ]
+            save_asset_mappings(ctx.engine, department, mappings[department])
+        save_settings(settings, engine=ctx.engine)
+        outcomes = refresh_daily_sources(ctx.engine, settings, settle_seconds=0)
+        failed = [result for result in outcomes if result["status"] == "failed"]
+        _flash(f"Loaded synthetic sample data: {len(outcomes) - len(failed)} imported, {len(failed)} failed.")
+    department_tabs = st.tabs(["FA", "SMT"])
+    for department, department_tab in zip(("FA", "SMT"), department_tabs):
+        with department_tab:
+            config = (ctx.settings.get("daily_sources") or {}).get(department, {})
+            source_tabs = st.tabs(["FLD", "Fiix", "Ignition", "Reporting rules", "Asset mapping", "Import status"])
+            for source, source_tab in zip(("fld", "fiix", "ignition"), source_tabs[:3]):
+                with source_tab:
+                    source_config = config.get(source, {})
+                    st.caption(
+                        "Set source field mappings to the exact column headings in the report. "
+                        "For FLD, metrics and downtime are parsed as independent tables."
+                        if source == "fld" else
+                        "Identifiers are imported as text. Exact duplicate export rows are skipped, while "
+                        "different labor-detail rows for the same work order are retained."
+                        if source == "fiix" else
+                        "Map a reliable call identifier, machine/line, call time and duration columns. "
+                        "Duration inputs named *_seconds are converted to minutes."
+                    )
+                    with st.form(f"daily_source_{department}_{source}"):
+                        directory = st.text_input("Network folder (UNC or local)", source_config.get("directory", ""))
+                        patterns = st.text_input(
+                            "File patterns (comma separated)",
+                            ", ".join(source_config.get("patterns") or ["*.xlsx", "*.xls", "*.csv"]),
+                        )
+                        sheet = st.text_input(
+                            "Worksheet names (comma separated; blank scans all sheets)",
+                            source_config.get("sheet", ""),
+                        )
+                        if source in {"fld", "ignition"}:
+                            line_names = st.text_area(
+                                "Department line names (one per line; leave blank to import all lines)",
+                                "\n".join(source_config.get("line_names") or []),
+                                height=140,
+                            )
+                        if source == "fld":
+                            metrics_json = st.text_area(
+                                "FLD performance table column mapping (JSON)",
+                                json.dumps(source_config.get("metrics_columns", {}), indent=2),
+                                height=220,
+                            )
+                            downtime_json = st.text_area(
+                                "FLD downtime table column mapping (JSON)",
+                                json.dumps(source_config.get("downtime_columns", {}), indent=2),
+                                height=180,
+                            )
+                        else:
+                            columns_json = st.text_area(
+                                "Source column mapping (JSON)",
+                                json.dumps(source_config.get("columns", {}), indent=2),
+                                height=280,
+                            )
+                        if st.form_submit_button(f"Save {department} {source.upper()} settings", type="primary"):
+                            try:
+                                settings = deepcopy(ctx.settings)
+                                target = settings.setdefault("daily_sources", {}).setdefault(department, {}).setdefault(
+                                    source, {})
+                                target.update(
+                                    directory=directory.strip(),
+                                    patterns=[item.strip() for item in patterns.split(",") if item.strip()],
+                                    sheet=sheet.strip(),
+                                )
+                                if source == "fld":
+                                    metrics = json.loads(metrics_json)
+                                    downtime = json.loads(downtime_json)
+                                    if not isinstance(metrics, dict) or not isinstance(downtime, dict):
+                                        raise ValueError("Both FLD mappings must be JSON objects.")
+                                    target["metrics_columns"] = metrics
+                                    target["downtime_columns"] = downtime
+                                else:
+                                    columns = json.loads(columns_json)
+                                    if not isinstance(columns, dict):
+                                        raise ValueError("The source mapping must be a JSON object.")
+                                    target["columns"] = columns
+                                if source in {"fld", "ignition"}:
+                                    target["line_names"] = [
+                                        line.strip() for line in line_names.splitlines() if line.strip()
+                                    ]
+                                save_settings(settings, engine=ctx.engine)
+                            except (json.JSONDecodeError, ValueError) as exc:
+                                st.error(f"Settings were not saved: {exc}")
+                            else:
+                                _flash(f"{department} {source.upper()} settings saved.")
+
+            with source_tabs[3]:
+                st.caption("Shift boundaries are start-inclusive and end-exclusive. The 3rd shift may cross midnight.")
+                app_settings = get_app_settings(ctx.engine)
+                windows = deepcopy(app_settings.get("daily_shift_windows", {}).get(department, {}))
+                targets = app_settings.get("daily_availability_target", {})
+                green = app_settings.get("daily_availability_green", {})
+                colors = app_settings.get("daily_availability_colors", {}).get(
+                    department, {"red": "#dc2626", "yellow": "#f59e0b", "green": "#16a34a"})
+                top_n = app_settings.get("daily_downtime_top_n", {})
+                reporting_start = app_settings.get("daily_reporting_day_start", {})
+                with st.form(f"daily_rules_{department}"):
+                    day_start = st.text_input("Production-day start (HH:MM)", reporting_start.get(department, "07:00"))
+                    c1, c2, c3 = st.columns(3)
+                    starts, ends = {}, {}
+                    for column, shift in zip((c1, c2, c3), ("1st", "2nd", "3rd")):
+                        with column:
+                            pair = windows.get(shift, ["07:00", "15:00"])
+                            starts[shift] = st.text_input(f"{shift} start", pair[0], key=f"{department}_{shift}_start")
+                            ends[shift] = st.text_input(f"{shift} end", pair[1], key=f"{department}_{shift}_end")
+                    target = st.number_input("Low-availability target (%)", 0.0, 100.0,
+                                             float(targets.get(department, 80.0)), 0.5)
+                    green_target = st.number_input("Green threshold (%)", 0.0, 100.0,
+                                                   float(green.get(department, 88.5)), 0.5)
+                    count = st.number_input("High-downtime ranking size", 1, 50,
+                                            int(top_n.get(department, 4)), 1)
+                    color_cols = st.columns(3)
+                    red_color = color_cols[0].color_picker("Red status color", colors.get("red", "#dc2626"))
+                    yellow_color = color_cols[1].color_picker("Yellow status color", colors.get("yellow", "#f59e0b"))
+                    green_color = color_cols[2].color_picker("Green status color", colors.get("green", "#16a34a"))
+                    if st.form_submit_button(f"Save {department} reporting rules", type="primary"):
+                        try:
+                            if green_target < target:
+                                raise ValueError("The green threshold must be at or above the low-availability target.")
+                            for value in [day_start, *starts.values(), *ends.values()]:
+                                datetime.strptime(value, "%H:%M")
+                            settings = {
+                                "daily_shift_windows": deepcopy(app_settings.get("daily_shift_windows", {})),
+                                "daily_reporting_day_start": deepcopy(reporting_start),
+                                "daily_availability_target": deepcopy(targets),
+                                "daily_availability_green": deepcopy(green),
+                                "daily_availability_colors": deepcopy(
+                                    app_settings.get("daily_availability_colors", {})),
+                                "daily_downtime_top_n": deepcopy(top_n),
+                            }
+                            settings["daily_shift_windows"][department] = {
+                                shift: [starts[shift], ends[shift]] for shift in ("1st", "2nd", "3rd")
+                            }
+                            settings["daily_reporting_day_start"][department] = day_start
+                            settings["daily_availability_target"][department] = target
+                            settings["daily_availability_green"][department] = green_target
+                            settings["daily_availability_colors"][department] = {
+                                "red": red_color, "yellow": yellow_color, "green": green_color,
+                            }
+                            settings["daily_downtime_top_n"][department] = count
+                            for key, value in settings.items():
+                                set_app_setting(ctx.engine, key, value, bump=False)
+                        except ValueError as exc:
+                            st.error(f"Reporting rules were not saved: {exc}")
+                        else:
+                            _flash(f"{department} reporting rules saved.")
+
+            with source_tabs[4]:
+                mappings = daily_repository.load_daily_mappings(ctx.engine, department)
+                line_names = read_df(
+                    ctx.engine,
+                    """SELECT DISTINCT line_name FROM daily_fld_metrics
+                       WHERE department=:department ORDER BY line_name""",
+                    {"department": department},
+                )
+                known = set(mappings["fld_line_name"]) if not mappings.empty else set()
+                missing = [
+                    {"mapping_id": None, "fld_line_name": line, "parent_asset": "", "aliases": "", "included": True}
+                    for line in line_names.get("line_name", []) if line not in known
+                ]
+                mapping_rows = pd.concat([mappings, pd.DataFrame(missing)], ignore_index=True)
+                if mapping_rows.empty:
+                    mapping_rows = pd.DataFrame(columns=[
+                        "mapping_id", "fld_line_name", "parent_asset", "aliases", "included",
+                    ])
+                st.caption("One line may map to multiple parent assets. Separate aliases with commas or new lines. "
+                           "Unmapped lines remain unassigned until reviewed.")
+                edited = st.data_editor(
+                    mapping_rows,
+                    num_rows="dynamic",
+                    hide_index=True,
+                    key=f"daily_asset_mappings_{department}",
+                    column_order=["fld_line_name", "parent_asset", "aliases", "included"],
+                    column_config={
+                        "mapping_id": None,
+                        "fld_line_name": st.column_config.TextColumn("FLD line", required=True),
+                        "parent_asset": st.column_config.TextColumn("Fiix parent asset", required=True),
+                        "aliases": st.column_config.TextColumn("Aliases"),
+                        "included": st.column_config.CheckboxColumn("Include", default=True),
+                    },
+                )
+                if st.button("Save asset mappings", type="primary", key=f"save_daily_mappings_{department}"):
+                    try:
+                        rows = edited.to_dict("records")
+                        incomplete = [row for row in rows
+                                      if str(row.get("fld_line_name") or "").strip()
+                                      and not str(row.get("parent_asset") or "").strip()]
+                        complete = [row for row in rows if str(row.get("fld_line_name") or "").strip()
+                                    and str(row.get("parent_asset") or "").strip()]
+                        save_asset_mappings(ctx.engine, department, complete)
+                        message = f"{department} asset mappings saved."
+                        if incomplete:
+                            message += f" {len(incomplete)} line(s) remain unmapped."
+                        _flash(message)
+                    except ValueError as exc:
+                        st.error(str(exc))
+
+            with source_tabs[5]:
+                history = daily_repository.load_daily_import_history(ctx.engine, department)
+                if history.empty:
+                    st.info("No daily report imports have been attempted.")
+                else:
+                    show_table(history.head(500), {
+                        "imported_at": "Attempted",
+                        "source": "Source",
+                        "filename": "File",
+                        "status": "Status",
+                        "report_date": "Report date",
+                        "period_start": "Period start",
+                        "period_end": "Period end",
+                        "row_count": "Rows",
+                        "warnings": "Error / warning",
+                        "full_path": "Path",
+                    })
+                if st.button("Refresh Now", icon=":material/sync:", key=f"daily_refresh_{department}"):
+                    outcomes = [result for result in refresh_daily_sources(ctx.engine, ctx.settings)
+                                if result["department"] == department]
+                    failures = [result for result in outcomes if result["status"] == "failed"]
+                    _flash(f"Processed {len(outcomes)} {department} daily source file(s); "
+                           f"{len(failures)} failed.")
 
 
 NO_SHIFT = "(Not assigned)"

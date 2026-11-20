@@ -1,0 +1,1000 @@
+"""Daily Final Assembly and SMT maintenance performance dashboard."""
+from __future__ import annotations
+
+from datetime import date, datetime, time, timedelta
+
+import pandas as pd
+import plotly.graph_objects as go
+import streamlit as st
+
+from database import daily_repository
+from database.database import get_app_settings, read_df
+from ingestion.daily_reports import (
+    DEPARTMENTS,
+    assign_shift,
+    reporting_date,
+    save_daily_actions,
+)
+
+NO_MATCH = "No matching maintenance activity found for this period."
+
+
+def _norm(value) -> str:
+    return " ".join(str(value or "").strip().casefold().split())
+
+
+def _percent_average(rows: pd.DataFrame, column: str) -> tuple[float | None, str]:
+    valid = rows[rows[column].notna()]
+    if valid.empty:
+        return None, "Not available"
+    planned = (pd.to_numeric(valid["planned_hours"], errors="coerce") if "planned_hours" in valid
+               else pd.Series(index=valid.index, dtype="float64"))
+    values = pd.to_numeric(valid[column], errors="coerce")
+    if planned.notna().all() and (planned > 0).all():
+        return float((values * planned).sum() / planned.sum()), "Weighted by planned operating hours"
+    return float(values.mean()), "Simple average; planned operating time unavailable"
+
+
+def _line_metrics(
+    metrics: pd.DataFrame,
+    downtime: pd.DataFrame,
+    mappings: pd.DataFrame,
+    shift: str = "All shifts",
+) -> pd.DataFrame:
+    columns = ["line_name", "parent_asset", "availability_pct", "planned_hours",
+               "unplanned_downtime_hours", "oee_pct", "performance_pct", "fld_ftt_pct", "availability_basis"]
+    if metrics.empty:
+        return pd.DataFrame(columns=columns)
+    selected = metrics.copy()
+    if shift != "All shifts":
+        if not selected["shift"].fillna("").astype(str).str.strip().ne("").any():
+            return pd.DataFrame(columns=columns)
+        selected = selected[selected["shift"].fillna("").astype(str).str.strip() == shift]
+    included = mappings.copy()
+    if not included.empty:
+        included = included[included["included"].fillna(False).astype(bool)]
+    map_rows = {}
+    if not included.empty:
+        for line, rows in included.groupby(included["fld_line_name"].map(_norm)):
+            map_rows[line] = rows[["parent_asset"]].drop_duplicates()["parent_asset"].tolist()
+
+    downtime_by_line = {}
+    selected_downtime = downtime
+    if shift != "All shifts":
+        if not selected_downtime.empty and selected_downtime["shift"].fillna("").astype(str).str.strip().ne("").any():
+            selected_downtime = selected_downtime[
+                selected_downtime["shift"].fillna("").astype(str).str.strip() == shift
+            ]
+        else:
+            selected_downtime = selected_downtime.iloc[0:0]
+    if not selected_downtime.empty:
+        for line, group in selected_downtime.groupby(selected_downtime["line_name"].map(_norm)):
+            downtime_by_line[line] = pd.to_numeric(group["duration_hours"], errors="coerce").sum(min_count=1)
+
+    result = []
+    for line, group in selected.groupby(selected["line_name"].map(_norm), sort=False):
+        display_line = str(group["line_name"].iloc[0])
+        availability, basis = _percent_average(group, "availability_pct")
+        # Prefer the independent downtime table; use a line-level total only when that table has no row.
+        if line in downtime_by_line:
+            downtime_value = downtime_by_line[line]
+        elif group["unplanned_downtime_hours"].notna().any():
+            downtime_value = pd.to_numeric(group["unplanned_downtime_hours"], errors="coerce").sum(min_count=1)
+        else:
+            downtime_value = None
+        assets = map_rows.get(line) or [""]
+        result.extend({
+            "line_name": display_line,
+            "parent_asset": parent or f"Unmapped: {display_line}",
+            "availability_pct": availability,
+            "planned_hours": pd.to_numeric(group["planned_hours"], errors="coerce").sum(min_count=1),
+            "unplanned_downtime_hours": downtime_value,
+            "oee_pct": _percent_average(group, "oee_pct")[0],
+            "performance_pct": _percent_average(group, "performance_pct")[0],
+            "fld_ftt_pct": _percent_average(group, "fld_ftt_pct")[0],
+            "availability_basis": basis,
+        } for parent in assets)
+    return pd.DataFrame(result, columns=columns)
+
+
+def _add_reporting_fields(
+    frame: pd.DataFrame,
+    timestamp_column: str,
+    day_start: str,
+    windows: dict,
+) -> pd.DataFrame:
+    result = frame.copy()
+    if result.empty:
+        result["report_date"] = pd.Series(dtype="object")
+        result["shift"] = pd.Series(dtype="object")
+        return result
+    timestamps = pd.to_datetime(result[timestamp_column], errors="coerce")
+    result["report_date"] = timestamps.map(
+        lambda value: reporting_date(value.to_pydatetime(), day_start) if pd.notna(value) else None
+    )
+    result["shift"] = timestamps.map(
+        lambda value: assign_shift(value.to_pydatetime(), windows)
+        if pd.notna(value) and value.time() != time(0, 0) else None
+    )
+    return result
+
+
+def _mapped_aliases(mappings: pd.DataFrame, asset: str) -> tuple[set[str], set[str]]:
+    if mappings.empty:
+        return set(), set()
+    rows = mappings[
+        mappings["included"].fillna(False).astype(bool)
+        & (mappings["parent_asset"].map(_norm) == _norm(asset))
+    ]
+    lines, aliases = set(), set()
+    for _, row in rows.iterrows():
+        line = str(row["fld_line_name"])
+        lines.add(_norm(line))
+        aliases.add(_norm(line))
+        aliases.add(_norm(asset))
+        aliases.update(_norm(value) for value in str(row.get("aliases") or "").replace("\n", ",").split(",")
+                       if _norm(value))
+    return lines, aliases
+
+
+def _asset_activity(
+    asset: str,
+    mappings: pd.DataFrame,
+    work_orders: pd.DataFrame,
+    calls: pd.DataFrame,
+    downtime: pd.DataFrame,
+) -> tuple[str, pd.DataFrame, pd.DataFrame]:
+    lines, aliases = _mapped_aliases(mappings, asset)
+    orders = work_orders[work_orders["parent_asset"].map(_norm) == _norm(asset)].copy()
+    ignition = calls[calls["line_name"].map(_norm).isin(aliases)].copy()
+    pieces = []
+    if not orders.empty:
+        unique_wo = orders["wo"].nunique()
+        pieces.append(f"Fiix records: {unique_wo} unique work order(s)")
+        notes = []
+        for _, row in orders.iterrows():
+            text = " — ".join(str(value).strip() for value in (
+                row.get("task_description"), row.get("completion_notes")
+            ) if pd.notna(value) and str(value).strip())
+            if text and text not in notes:
+                notes.append(text)
+        if notes:
+            pieces.append("Notes: " + "; ".join(notes[:3]))
+        elif unique_wo:
+            pieces.append("Further review needed: no readable task or completion notes.")
+        sub_assets = sorted(set(orders["sub_asset"].dropna().astype(str)) - {""})
+        if sub_assets:
+            pieces.append("Fiix sub-assets: " + ", ".join(sub_assets[:5]))
+        order_status = orders.get("status", pd.Series("", index=orders.index))
+        normalized_status = order_status.fillna("").astype(str).str.strip().str.casefold()
+        open_orders = orders[normalized_status.ne("") & ~normalized_status.isin(
+            {"closed", "complete", "completed", "cancelled", "canceled"})]
+        if not open_orders.empty:
+            statuses = sorted(set(open_orders["status"].dropna().astype(str)) - {""})
+            pieces.append(f"Non-closed Fiix status recorded: {', '.join(statuses) or 'blank'}")
+    if not ignition.empty:
+        pieces.append(f"Ignition records: {ignition['record_id'].nunique()} matched call(s) by configured asset name")
+        descriptions = [str(value).strip() for value in ignition["event_description"].dropna().unique()
+                        if str(value).strip()]
+        if descriptions:
+            pieces.append("Call notes: " + "; ".join(descriptions[:3]))
+    if pieces and not downtime.empty:
+        mapped_lines = {name for name in lines}
+        line_downtime = downtime[downtime["line_name"].map(_norm).isin(mapped_lines)]
+        stations = sorted(set(line_downtime["station"].dropna().astype(str)) - {""})
+        if stations:
+            pieces.append("FLD stations reported: " + ", ".join(stations[:5]))
+    if not pieces:
+        return NO_MATCH, orders, ignition
+    summary = " · ".join(pieces)
+    return (summary[:397] + "..." if len(summary) > 400 else summary), orders, ignition
+
+
+def _work_order_category(value: str, reactive_prefixes: list[str], pm_terms: list[str]) -> str:
+    text = str(value or "").casefold().strip()
+    if any(text.startswith(prefix.casefold()) for prefix in reactive_prefixes if prefix):
+        return "Reactive"
+    if any(term.casefold() in text for term in pm_terms if term):
+        return "PM"
+    return "Other"
+
+
+def _four_week_table(
+    metrics: pd.DataFrame,
+    downtime: pd.DataFrame,
+    work_orders: pd.DataFrame,
+    calls: pd.DataFrame,
+    coverage: dict[str, set[date]],
+    end_date: date,
+) -> tuple[pd.DataFrame, dict[str, tuple[float | None, int]]]:
+    start_date = end_date - timedelta(days=27)
+    days = [start_date + timedelta(days=index) for index in range(28)]
+    measures: dict[str, list[float | None]] = {
+        "Availability (%)": [],
+        "Unplanned downtime (h)": [],
+        "Reactive work orders": [],
+        "Completed PM work orders": [],
+        "Maintenance calls": [],
+        "Reactive technician labor (h)": [],
+        "Average acknowledgment (min)": [],
+        "Average response (min)": [],
+        "Average repair (min)": [],
+        "Average call duration (min)": [],
+    }
+    duration_counts = {
+        name: [] for name in (
+            "Average acknowledgment (min)",
+            "Average response (min)",
+            "Average repair (min)",
+            "Average call duration (min)",
+        )
+    }
+    for day in days:
+        day_metrics = metrics[metrics["report_date"].dt.date == day] if not metrics.empty else metrics
+        availability, _ = _percent_average(day_metrics, "availability_pct") if not day_metrics.empty else (None, "")
+        measures["Availability (%)"].append(availability)
+
+        day_downtime = downtime[downtime["report_date"].dt.date == day] if not downtime.empty else downtime
+        metric_downtime = day_metrics["unplanned_downtime_hours"].dropna() if not day_metrics.empty else pd.Series(dtype=float)
+        if not day_downtime.empty:
+            downtime_value = pd.to_numeric(day_downtime["duration_hours"], errors="coerce").sum(min_count=1)
+        elif not metric_downtime.empty:
+            downtime_value = pd.to_numeric(metric_downtime, errors="coerce").sum(min_count=1)
+        else:
+            downtime_value = None
+        measures["Unplanned downtime (h)"].append(float(downtime_value) if pd.notna(downtime_value) else None)
+
+        day_orders = work_orders[work_orders["report_date"] == day] if not work_orders.empty else work_orders
+        reactive = day_orders[day_orders["category"] == "Reactive"]
+        pm = day_orders[day_orders["category"] == "PM"]
+        fiix_covered = day in coverage.get("fiix", set())
+        if fiix_covered or not reactive.empty:
+            measures["Reactive work orders"].append(int(reactive["wo"].nunique()))
+        else:
+            measures["Reactive work orders"].append(None)
+        if fiix_covered or not pm.empty:
+            measures["Completed PM work orders"].append(int(pm["wo"].nunique()))
+        else:
+            measures["Completed PM work orders"].append(None)
+        labor = (
+            0.0 if reactive.empty and fiix_covered else
+            float(reactive["time_spent_hours"].sum(min_count=1))
+            if reactive["time_spent_hours"].notna().any() else None
+        )
+        measures["Reactive technician labor (h)"].append(labor)
+
+        day_calls = calls[calls["report_date"] == day] if not calls.empty else calls
+        ignition_covered = day in coverage.get("ignition", set())
+        if ignition_covered or not day_calls.empty:
+            measures["Maintenance calls"].append(int(day_calls["record_id"].nunique()))
+        else:
+            measures["Maintenance calls"].append(None)
+        for name, column in (
+            ("Average acknowledgment (min)", "ack_duration_min"),
+            ("Average response (min)", "response_duration_min"),
+            ("Average repair (min)", "repair_duration_min"),
+            ("Average call duration (min)", "call_duration_min"),
+        ):
+            vals = pd.to_numeric(day_calls[column], errors="coerce").dropna() if not day_calls.empty else pd.Series(dtype=float)
+            measures[name].append(float(vals.mean()) if not vals.empty else None)
+            duration_counts[name].append(len(vals))
+
+    planned_by_day = []
+    for day in days:
+        day_rows = metrics[metrics["report_date"].dt.date == day] if not metrics.empty else metrics
+        valid_rows = day_rows[day_rows["availability_pct"].notna()] if not day_rows.empty else day_rows
+        planned = pd.to_numeric(valid_rows["planned_hours"], errors="coerce") if not valid_rows.empty else pd.Series(
+            dtype="float64")
+        planned_by_day.append(
+            float(planned.sum()) if not planned.empty and planned.notna().all() and (planned > 0).all() else None
+        )
+    table = pd.DataFrame({
+        "date": days,
+        "availability_planned_hours": planned_by_day,
+        **measures,
+        **{f"{name} call count": counts for name, counts in duration_counts.items()},
+    })
+    summary = {}
+    for name, values in measures.items():
+        valid = [float(value) for value in values if value is not None and pd.notna(value)]
+        if not valid:
+            summary[name] = (None, 0)
+        elif name == "Availability (%)":
+            available_rows = table[table[name].notna()]
+            planned = pd.to_numeric(available_rows["availability_planned_hours"], errors="coerce")
+            if planned.notna().all() and (planned > 0).all():
+                summary[name] = (
+                    float((available_rows[name] * planned).sum() / planned.sum()), len(valid))
+            else:
+                summary[name] = (sum(valid) / len(valid), len(valid))
+        elif name.startswith("Average "):
+            source_column = {
+                "Average acknowledgment (min)": "ack_duration_min",
+                "Average response (min)": "response_duration_min",
+                "Average repair (min)": "repair_duration_min",
+                "Average call duration (min)": "call_duration_min",
+            }[name]
+            duration_values = pd.to_numeric(calls[source_column], errors="coerce").dropna() if not calls.empty else pd.Series(
+                dtype="float64")
+            duration_days = calls.loc[
+                pd.to_numeric(calls[source_column], errors="coerce").notna(), "report_date"
+            ].nunique() if not calls.empty else 0
+            summary[name] = (
+                float(duration_values.mean()) if not duration_values.empty else None,
+                int(duration_days),
+            )
+        else:
+            summary[name] = (sum(valid) / len(valid), len(valid))
+
+    week_labels = []
+    week_starts = [start_date + timedelta(days=7 * index) for index in range(4)]
+    for index, week_start in enumerate(week_starts, start=1):
+        week_end = min(week_start + timedelta(days=6), end_date)
+        week_labels.append(f"Week {index} · {week_start:%b %d}–{week_end:%b %d}")
+    table.attrs["week_starts"] = week_starts
+    table.attrs["week_labels"] = week_labels
+    table.attrs["measure_names"] = list(measures)
+    return table, summary
+
+
+def _weekly_view(table: pd.DataFrame) -> pd.DataFrame:
+    weekly = []
+    for index, start in enumerate(table.attrs["week_starts"]):
+        rows = table[(table["date"] >= start) & (table["date"] < start + timedelta(days=7))]
+        item = {"Week": table.attrs["week_labels"][index]}
+        for column in table.attrs["measure_names"]:
+            values = pd.to_numeric(rows[column], errors="coerce").dropna()
+            if values.empty:
+                item[column] = None
+            elif column == "Availability (%)":
+                available_rows = rows[rows[column].notna()]
+                planned = pd.to_numeric(available_rows["availability_planned_hours"], errors="coerce")
+                if planned.notna().all() and (planned > 0).all():
+                    item[column] = float((available_rows[column] * planned).sum() / planned.sum())
+                else:
+                    item[column] = float(values.mean())
+            elif column.startswith("Average "):
+                counts = pd.to_numeric(rows[f"{column} call count"], errors="coerce").fillna(0)
+                valid_rows = rows[rows[column].notna() & (counts > 0)]
+                weights = pd.to_numeric(valid_rows[f"{column} call count"], errors="coerce")
+                item[column] = float((valid_rows[column] * weights).sum() / weights.sum()) \
+                    if not valid_rows.empty and weights.sum() > 0 else None
+            else:
+                item[column] = float(values.sum())
+        weekly.append(item)
+    return pd.DataFrame(weekly)
+
+
+def _source_coverage(history: pd.DataFrame, start: date, end: date) -> dict[str, set[date]]:
+    coverage = {source: set() for source in ("fld", "fiix", "ignition")}
+    if history.empty:
+        return coverage
+    current = history[(history["status"] == "success") & history["report_date"].notna()]
+    for _, row in current.iterrows():
+        if row["source"] in coverage and start <= row["report_date"].date() <= end:
+            coverage[row["source"]].add(row["report_date"].date())
+    return coverage
+
+
+def _latest_source_rows(history: pd.DataFrame) -> pd.DataFrame:
+    if history.empty:
+        return pd.DataFrame()
+    current = history[history["status"] != "superseded"]
+    return current.sort_values("imported_at").groupby("source", as_index=False).tail(1)
+
+
+SHIFT_NAMES = ["1st", "2nd", "3rd"]
+CHART_CATEGORY_COLORS = {
+    "Changeover": "#1f5c7a",
+    "Consumables": "#e07b39",
+    "Engineering": "#2d6a3e",
+    "Preventative (PM)": "#1ba3d6",
+    "Reactive": "#9b2c8f",
+    "Reactive-Controls": "#6aa84f",
+    "Reactive-ENG": "#0b4a6b",
+    "Reactive-O.E.": "#b5651d",
+    "Reactive-Process Checks": "#14532d",
+    "Other": "#9ca3af",
+}
+
+
+def _chart_category(value) -> str:
+    text = str(value or "").strip()
+    return text if text in CHART_CATEGORY_COLORS else "Other"
+
+
+def _shift_availability_tiles(
+    metrics: pd.DataFrame,
+    target: float,
+    green_target: float,
+    colors: dict[str, str],
+) -> None:
+    st.markdown("**Availability by shift**")
+    for column, name in zip(st.columns(3), SHIFT_NAMES):
+        value = None
+        if not metrics.empty and "shift" in metrics:
+            rows = metrics[metrics["shift"].fillna("").astype(str).str.strip() == name]
+            value = _percent_average(rows, "availability_pct")[0] if not rows.empty else None
+        if value is None:
+            background, text = "#6b7280", "Not available"
+        else:
+            background = (colors["red"] if value < target
+                          else colors["yellow"] if value <= green_target else colors["green"])
+            text = f"{value:.1f}%"
+        column.markdown(
+            f"<div style='background:{background};color:white;border-radius:6px;padding:12px;text-align:center'>"
+            f"<div style='font-size:0.85rem'>{name} Shift</div>"
+            f"<div style='font-size:1.4rem;font-weight:600'>{text}</div></div>",
+            unsafe_allow_html=True,
+        )
+
+
+def _concern_scatter(
+    lines: pd.DataFrame,
+    target: float,
+    green_target: float,
+    colors: dict[str, str],
+) -> go.Figure | None:
+    valid = lines[lines["availability_pct"].notna() & lines["unplanned_downtime_hours"].notna()]
+    if valid.empty:
+        return None
+    availability = valid["availability_pct"]
+    groups = [
+        (f"High concern (<{target:g}%)", availability < target, colors["red"]),
+        (f"Watch ({target:g}%–{green_target:g}%)", (availability >= target) & (availability <= green_target),
+         colors["yellow"]),
+        (f"Stable (>{green_target:g}%)", availability > green_target, colors["green"]),
+    ]
+    fig = go.Figure()
+    for name, mask, color in groups:
+        subset = valid[mask]
+        if subset.empty:
+            continue
+        fig.add_trace(go.Scatter(
+            x=subset["availability_pct"],
+            y=subset["unplanned_downtime_hours"],
+            mode="markers+text",
+            text=subset["parent_asset"],
+            textposition="top center",
+            name=name,
+            marker={"color": color, "size": 12},
+        ))
+    fig.update_layout(
+        height=380,
+        margin={"l": 10, "r": 10, "t": 30, "b": 10},
+        legend={"orientation": "h", "y": -0.2},
+        xaxis={"title": "Availability (%)", "ticksuffix": "%"},
+        yaxis={"title": "Unplanned downtime (h)", "rangemode": "tozero"},
+    )
+    return fig
+
+
+def _shift_category_chart(day_orders: pd.DataFrame) -> go.Figure | None:
+    frame = day_orders[day_orders["shift"].isin(SHIFT_NAMES)] if not day_orders.empty else day_orders
+    if frame.empty:
+        return None
+    frame = frame.assign(chart_category=frame["wo_type"].map(_chart_category))
+    counts = frame.groupby(["shift", "chart_category"])["wo"].nunique().unstack(fill_value=0).reindex(
+        SHIFT_NAMES, fill_value=0)
+    fig = go.Figure()
+    for category, color in CHART_CATEGORY_COLORS.items():
+        if category in counts.columns:
+            fig.add_trace(go.Bar(
+                x=[f"{name} shift" for name in counts.index],
+                y=counts[category],
+                name=category,
+                marker_color=color,
+            ))
+    fig.update_layout(
+        barmode="stack",
+        height=380,
+        margin={"l": 10, "r": 10, "t": 30, "b": 10},
+        legend={"orientation": "v", "x": 1.02},
+        yaxis_title="Completed work orders",
+    )
+    return fig
+
+
+def _reactive_asset_chart(reactive: pd.DataFrame, asset: str, rank: int) -> go.Figure:
+    rows = reactive[reactive["parent_asset"] == asset]
+    counts = (rows.assign(sub_asset=rows["sub_asset"].fillna("Unspecified").astype(str))
+              .groupby("sub_asset")["wo"].nunique().sort_values())
+    fig = go.Figure(go.Bar(
+        x=counts.values,
+        y=counts.index,
+        orientation="h",
+        text=counts.values,
+        textposition="auto",
+        marker_color="#2563eb",
+    ))
+    fig.update_layout(
+        title=f"#{rank} Reactive Parent Asset: {asset}",
+        height=max(240, 90 + 26 * len(counts)),
+        margin={"l": 10, "r": 10, "t": 50, "b": 10},
+        xaxis={"title": "Reactive WO Count", "dtick": 1},
+        yaxis={"title": "Sub-Asset"},
+    )
+    return fig
+
+
+def _render_action_tracker(
+    ctx,
+    department: str,
+    report_day: date,
+    lines: pd.DataFrame,
+    mappings: pd.DataFrame,
+    orders: pd.DataFrame,
+    calls: pd.DataFrame,
+    downtime: pd.DataFrame,
+    actions: pd.DataFrame,
+    target: float,
+    top_n: int,
+) -> None:
+    st.subheader("Daily action tracker")
+    mode = st.selectbox(
+        "Tracker view",
+        ["Low availability and high downtime", "All high-downtime lines", "All tracked actions"],
+        key="daily_tracker_mode",
+    )
+    valid_downtime = lines[lines["unplanned_downtime_hours"].notna()].sort_values(
+        "unplanned_downtime_hours", ascending=False)
+    high_assets = set(valid_downtime.head(top_n)["parent_asset"])
+    low_assets = set(lines.loc[lines["availability_pct"] < target, "parent_asset"])
+    if mode == "Low availability and high downtime":
+        selected = lines[lines["parent_asset"].isin(high_assets & low_assets)].copy()
+    elif mode == "All high-downtime lines":
+        selected = lines[lines["parent_asset"].isin(high_assets)].copy()
+    else:
+        selected = pd.DataFrame()
+
+    summaries = {}
+    supporting = {}
+    for asset in set(selected.get("parent_asset", [])) | set(actions.get("parent_asset", [])):
+        text, wo_rows, call_rows = _asset_activity(asset, mappings, orders, calls, downtime)
+        summaries[asset] = text
+        supporting[asset] = (wo_rows, call_rows)
+    if mode == "All tracked actions":
+        view = actions.copy()
+        if view.empty:
+            st.info("No tracked actions exist for this report date.")
+            return
+        view["availability_pct"] = view["parent_asset"].map(
+            lines.drop_duplicates("parent_asset").set_index("parent_asset")["availability_pct"])
+        view["unplanned_downtime_hours"] = view["parent_asset"].map(
+            lines.drop_duplicates("parent_asset").set_index("parent_asset")["unplanned_downtime_hours"])
+        view["maintenance_summary"] = view["parent_asset"].map(summaries).fillna(NO_MATCH)
+    else:
+        if selected.empty:
+            st.info("No lines meet the selected action-tracker criteria for this period.")
+            return
+        manual = actions.drop_duplicates("parent_asset").set_index("parent_asset") if not actions.empty else pd.DataFrame()
+        view = selected.copy()
+        view["action_id"] = view["parent_asset"].map(manual["action_id"]) if not actions.empty else None
+        for field in ("action", "owner", "due_date", "status", "follow_up_notes"):
+            view[field] = view["parent_asset"].map(manual[field]) if not actions.empty else None
+        view["status"] = view["status"].fillna("Open")
+        view["maintenance_summary"] = view["parent_asset"].map(summaries)
+        view["department"] = department
+        view["report_date"] = report_day
+
+    display = view[[
+        "action_id", "department", "report_date", "parent_asset", "availability_pct",
+        "unplanned_downtime_hours", "maintenance_summary", "action", "owner", "due_date", "status",
+        "follow_up_notes",
+    ]].copy()
+    edited = st.data_editor(
+        display,
+        hide_index=True,
+        num_rows="fixed",
+        key=f"daily_actions_{department}_{report_day}_{mode}",
+        column_config={
+            "action_id": None,
+            "department": None,
+            "report_date": None,
+            "parent_asset": st.column_config.TextColumn("Parent Asset", disabled=True),
+            "availability_pct": st.column_config.NumberColumn("Availability", format="%.1f%%", disabled=True),
+            "unplanned_downtime_hours": st.column_config.NumberColumn("Unplanned Downtime (h)",
+                                                                       format="%.1f", disabled=True),
+            "maintenance_summary": st.column_config.TextColumn("Maintenance Activity Summary", disabled=True,
+                                                                width="large"),
+            "action": st.column_config.TextColumn("Action", width="medium"),
+            "owner": st.column_config.TextColumn("Owner"),
+            "due_date": st.column_config.DateColumn("Date"),
+            "status": st.column_config.SelectboxColumn("Status", options=["Open", "In Progress", "Complete", "On Hold"]),
+            "follow_up_notes": st.column_config.TextColumn("Follow-up Notes", width="medium"),
+        },
+    )
+    if st.button("Save action updates", type="primary", key=f"save_daily_actions_{department}_{report_day}_{mode}"):
+        try:
+            save_daily_actions(ctx.engine, edited.to_dict("records"))
+        except ValueError as exc:
+            st.error(str(exc))
+        else:
+            st.success("Manual actions saved. Imported summaries remain separate from follow-up fields.")
+            st.rerun()
+
+    for asset, (wo_rows, call_rows) in supporting.items():
+        with st.expander(f"Supporting records · {asset}"):
+            if not wo_rows.empty:
+                st.markdown("**Fiix work orders**")
+                st.dataframe(wo_rows[[
+                    "wo", "wo_type", "parent_asset", "sub_asset", "task_description", "completion_notes",
+                    "technician", "time_spent_hours", "date_completed",
+                ]], hide_index=True, use_container_width=True)
+            if not call_rows.empty:
+                st.markdown("**Ignition calls matched by configured asset name**")
+                st.dataframe(call_rows[[
+                    "call_id", "line_name", "event_description", "technician", "call_time",
+                    "call_duration_min", "ack_duration_min", "response_duration_min", "repair_duration_min",
+                ]], hide_index=True, use_container_width=True)
+            if wo_rows.empty and call_rows.empty:
+                st.caption(NO_MATCH)
+
+    if not actions.empty:
+        with st.expander("Manual action edit history"):
+            history = read_df(
+                ctx.engine,
+                """SELECT h.history_id, a.parent_asset, h.saved_at, h.before_json, h.after_json
+                   FROM daily_action_history h JOIN daily_actions a ON a.action_id=h.action_id
+                   WHERE a.department=:department AND a.report_date=:report_day
+                   ORDER BY h.saved_at DESC""",
+                {"department": department, "report_day": report_day.isoformat()},
+            )
+            if history.empty:
+                st.caption("No manual action edits have been recorded yet.")
+            else:
+                st.dataframe(history, hide_index=True, use_container_width=True)
+
+
+def render(ctx) -> None:
+    st.markdown(
+        "<style>@media print { @page { size: landscape; margin: 0.4in; } "
+        "section[data-testid='stSidebar'], header, footer { display: none !important; } "
+        "section.main { width: 100% !important; } }</style>",
+        unsafe_allow_html=True,
+    )
+    st.title("Daily Maintenance Dashboard")
+    settings = get_app_settings(ctx.engine)
+    department = st.segmented_control("Department", list(DEPARTMENTS), default="FA", key="daily_department")
+    if not department:
+        department = "FA"
+    history = daily_repository.load_daily_import_history(ctx.engine, department)
+    metrics_all, downtime_all = daily_repository.load_daily_fld(
+        ctx.engine, department, date(2000, 1, 1), date(2100, 12, 31))
+    latest_dates = metrics_all["report_date"].dropna() if not metrics_all.empty else pd.Series(dtype="datetime64[ns]")
+    default_day = latest_dates.max().date() if not latest_dates.empty else date.today()
+    report_day = st.date_input("Report date", value=default_day, key="daily_report_date")
+    trend_start = report_day - timedelta(days=27)
+    day_start = settings.get("daily_reporting_day_start", {}).get(department, "07:00")
+    shift_windows = settings.get("daily_shift_windows", {}).get(department, {})
+    target = float(settings.get("daily_availability_target", {}).get(department, 80.0))
+    green_target = float(settings.get("daily_availability_green", {}).get(department, 88.5))
+    availability_colors = settings.get("daily_availability_colors", {}).get(
+        department, {"red": "#dc2626", "yellow": "#f59e0b", "green": "#16a34a"})
+    top_n = int(settings.get("daily_downtime_top_n", {}).get(department, 4))
+    reactive_prefixes = settings.get("daily_reactive_prefixes") or ["Reactive"]
+    pm_terms = settings.get("daily_pm_terms") or ["PM", "Prevent"]
+
+    latest = _latest_source_rows(history)
+    source_cols = st.columns(3)
+    for column, source, label in zip(source_cols, ("fld", "fiix", "ignition"), ("FLD", "Fiix", "Ignition")):
+        row = latest[latest["source"] == source] if not latest.empty else pd.DataFrame()
+        successes = history[(history["source"] == source) & (history["status"] == "success")] \
+            if not history.empty else pd.DataFrame()
+        if row.empty:
+            column.metric(f"{label} import", "Not available")
+            column.caption("No report has been imported.")
+        else:
+            last = row.iloc[-1]
+            status = str(last["status"]).capitalize()
+            column.metric(f"{label} import", status)
+            if not successes.empty:
+                latest_success = successes.sort_values("imported_at").iloc[-1]
+                period = (f"{latest_success['period_start']:%Y-%m-%d}–{latest_success['period_end']:%Y-%m-%d}"
+                          if pd.notna(latest_success.get("period_start"))
+                          and pd.notna(latest_success.get("period_end")) else "Period unknown")
+                column.caption(f"Last successful: {latest_success['filename']} · {period} · "
+                               f"{latest_success['imported_at']:%Y-%m-%d %H:%M}")
+                period_end = latest_success.get("period_end")
+                if pd.notna(period_end) and period_end.date() < report_day:
+                    column.warning(f"Last successful report ends on {period_end:%Y-%m-%d}; data is outdated "
+                                   "for the selected date.")
+            else:
+                column.caption("No successful report imported.")
+            if status == "Failed":
+                column.warning(str(last.get("warnings") or "Import failed; last successful data is retained."))
+
+    with st.expander("Reporting window and source coverage"):
+        st.caption(
+            f"Production day starts at {day_start}; reporting window for {report_day:%Y-%m-%d} is "
+            f"{report_day:%Y-%m-%d} {day_start} through the next day at {day_start} (end exclusive). "
+            "Times before the production-day start are assigned to the prior report date."
+        )
+        coverage = _source_coverage(history, trend_start, report_day)
+        st.write({name.upper(): f"{len(days)} dated successful report(s) in the 28-day period"
+                  for name, days in coverage.items()})
+
+    shift = st.selectbox("Shift", ["All shifts", "1st", "2nd", "3rd"], key="daily_shift")
+    mappings = daily_repository.load_daily_mappings(ctx.engine, department)
+    if not metrics_all.empty:
+        day_metrics = metrics_all[metrics_all["report_date"].dt.date == report_day]
+    else:
+        day_metrics = metrics_all
+    if not downtime_all.empty:
+        day_downtime = downtime_all[downtime_all["report_date"].dt.date == report_day]
+    else:
+        day_downtime = downtime_all
+    lines = _line_metrics(day_metrics, day_downtime, mappings, shift)
+
+    parent_options = sorted(lines["parent_asset"].dropna().unique()) if not lines.empty else []
+    parent = st.selectbox("Parent asset", ["All parent assets", *parent_options], key="daily_parent_asset")
+    if parent != "All parent assets":
+        lines = lines[lines["parent_asset"] == parent]
+
+    raw_orders = daily_repository.load_daily_work_orders(
+        ctx.engine, department, trend_start - timedelta(days=1), report_day)
+    raw_calls = daily_repository.load_daily_calls(ctx.engine, department, trend_start - timedelta(days=1), report_day)
+    orders = _add_reporting_fields(raw_orders, "date_completed", day_start, shift_windows)
+    calls = _add_reporting_fields(raw_calls, "call_time", day_start, shift_windows)
+    orders = orders[orders["report_date"].map(lambda value: value is not None and trend_start <= value <= report_day)]
+    calls = calls[calls["report_date"].map(lambda value: value is not None and trend_start <= value <= report_day)]
+    orders["category"] = orders["wo_type"].map(lambda value: _work_order_category(
+        value, reactive_prefixes, pm_terms))
+    if parent != "All parent assets":
+        orders = orders[orders["parent_asset"].map(_norm) == _norm(parent)]
+        _, aliases = _mapped_aliases(mappings, parent)
+        calls = calls[calls["line_name"].map(_norm).isin(aliases)]
+    if shift != "All shifts":
+        orders = orders[orders["shift"] == shift] if orders["shift"].notna().any() else orders.iloc[0:0]
+        calls = calls[calls["shift"] == shift] if calls["shift"].notna().any() else calls.iloc[0:0]
+
+    day_orders = orders[orders["report_date"] == report_day]
+    day_calls = calls[calls["report_date"] == report_day]
+    fld_shift_available = shift == "All shifts" or (
+        not day_metrics.empty and day_metrics["shift"].fillna("").astype(str).str.strip().ne("").any())
+    metric_lines = set(lines["line_name"].map(_norm)) if not lines.empty else set()
+    total_metrics = day_metrics
+    total_downtime = day_downtime
+    if shift != "All shifts":
+        if fld_shift_available:
+            total_metrics = total_metrics[total_metrics["shift"].fillna("").astype(str).str.strip() == shift]
+            if not total_downtime.empty and total_downtime["shift"].fillna("").astype(str).str.strip().ne("").any():
+                total_downtime = total_downtime[
+                    total_downtime["shift"].fillna("").astype(str).str.strip() == shift]
+            else:
+                total_downtime = total_downtime.iloc[0:0]
+        else:
+            total_metrics = total_metrics.iloc[0:0]
+            total_downtime = total_downtime.iloc[0:0]
+    if parent != "All parent assets":
+        total_metrics = total_metrics[total_metrics["line_name"].map(_norm).isin(metric_lines)]
+        total_downtime = total_downtime[total_downtime["line_name"].map(_norm).isin(metric_lines)]
+    fld_availability, availability_basis = (
+        _percent_average(total_metrics, "availability_pct") if not total_metrics.empty else (None, ""))
+    if not total_downtime.empty and total_downtime["duration_hours"].notna().any():
+        downtime_value = pd.to_numeric(total_downtime["duration_hours"], errors="coerce").sum(min_count=1)
+    elif not total_metrics.empty and total_metrics["unplanned_downtime_hours"].notna().any():
+        downtime_value = pd.to_numeric(total_metrics["unplanned_downtime_hours"], errors="coerce").sum(min_count=1)
+    else:
+        downtime_value = None
+    current_source = {
+        source: report_day in dates for source, dates in coverage.items()
+    }
+    reactive_count = int(day_orders.loc[day_orders["category"] == "Reactive", "wo"].nunique())
+    pm_completed_count = int(day_orders.loc[day_orders["category"] == "PM", "wo"].nunique())
+    reactive_known = current_source["fiix"] or reactive_count > 0
+    pm_known = current_source["fiix"] or pm_completed_count > 0
+    fiix_count = reactive_count if reactive_known else None
+    pm_count = pm_completed_count if pm_known else None
+    ignition_known = current_source["ignition"] or not day_calls.empty
+    call_count = int(day_calls["record_id"].nunique()) if ignition_known else None
+    reactive_orders = day_orders[day_orders["category"] == "Reactive"]
+    labor_hours = (
+        float(reactive_orders["time_spent_hours"].sum(min_count=1))
+        if reactive_orders["time_spent_hours"].notna().any()
+        else 0.0 if current_source["fiix"] and reactive_orders.empty
+        else None
+    )
+    duration_measures = []
+    for title, column in (
+        ("Avg acknowledgment", "ack_duration_min"),
+        ("Avg response", "response_duration_min"),
+        ("Avg repair", "repair_duration_min"),
+        ("Avg call duration", "call_duration_min"),
+    ):
+        values = pd.to_numeric(day_calls[column], errors="coerce").dropna() if not day_calls.empty else pd.Series(dtype=float)
+        duration_measures.append((title, float(values.mean()) if not values.empty else None))
+    metrics_cards = [
+        ("Availability", fld_availability if fld_shift_available else None, "%"),
+        ("Unplanned downtime", downtime_value, "h"),
+        ("Reactive work orders", fiix_count, "count"),
+        ("PM work orders completed", pm_count, "count"),
+        ("Maintenance calls", call_count, "count"),
+        ("Reactive technician labor", labor_hours, "h"),
+        *[(title, value, "min") for title, value in duration_measures],
+    ]
+    st.caption(f"Selected period: {report_day:%A, %B %d, %Y} · {shift} · "
+               f"{parent if parent != 'All parent assets' else 'All parent assets'}")
+    st.caption("FLD FTT is shown as a production measure; it is not maintenance first-time-fix performance.")
+    if shift != "All shifts" and not fld_shift_available:
+        st.warning("FLD availability is available only as a daily value; shift-level availability is unavailable.")
+    card_columns = st.columns(4)
+    for index, (label, value, unit) in enumerate(metrics_cards):
+        if value is None or pd.isna(value):
+            formatted = "Not available"
+        elif unit == "%":
+            formatted = f"{value:.1f}%"
+        elif unit == "h":
+            formatted = f"{value:.1f} h"
+        elif unit == "min":
+            formatted = f"{value:.1f} min"
+        else:
+            formatted = f"{value:,}"
+        card_columns[index % 4].metric(label, formatted)
+    if availability_basis:
+        st.caption(f"Availability method: {availability_basis}.")
+    if not current_source["fiix"]:
+        st.warning("Fiix has no dated successful report for this day. No work orders is not treated as zero activity.")
+    if not current_source["ignition"]:
+        st.warning("Ignition has no dated successful report for this day. No calls is not treated as zero activity.")
+
+    mapped_lines = {_norm(value) for value in mappings.get("fld_line_name", [])}
+    unmapped = sorted({
+        str(value) for value in metrics_all.get("line_name", [])
+        if _norm(value) not in mapped_lines
+    })
+    alias_assets: dict[str, set[str]] = {}
+    if not mappings.empty:
+        for _, mapping in mappings[mappings["included"].fillna(False).astype(bool)].iterrows():
+            aliases = [mapping["fld_line_name"], mapping["parent_asset"]]
+            aliases.extend(str(mapping.get("aliases") or "").replace("\n", ",").split(","))
+            for alias in aliases:
+                if _norm(alias):
+                    alias_assets.setdefault(_norm(alias), set()).add(str(mapping["parent_asset"]))
+    ambiguous_aliases = [alias for alias, assets in alias_assets.items() if len(assets) > 1]
+    if unmapped:
+        st.warning("Unmapped FLD lines: " + ", ".join(unmapped[:30]) + ". Review Administration → Daily Sources & Mapping.")
+    if ambiguous_aliases:
+        st.warning("Aliases mapped to multiple parent assets need review in Administration → Daily Sources & Mapping.")
+
+    actions = daily_repository.load_daily_actions(ctx.engine, department, report_day, report_day)
+    st.header(f"{department} Maintenance Call Dashboard")
+    _shift_availability_tiles(day_metrics, target, green_target, availability_colors)
+
+    chart_left, chart_right = st.columns(2)
+    with chart_left:
+        st.markdown("**Completed work orders by shift**")
+        figure = _shift_category_chart(day_orders)
+        if figure is None:
+            st.info("Completed-work-order shift assignment is unavailable because usable completion times are missing.")
+        else:
+            st.plotly_chart(figure, use_container_width=True)
+        st.caption("Work orders are counted uniquely using completion time. Types outside the slide categories "
+                   "are shown as Other.")
+    with chart_right:
+        st.markdown("**Parent asset performance: availability vs unplanned downtime**")
+        figure = _concern_scatter(lines, target, green_target, availability_colors)
+        if figure is None:
+            st.info("FLD performance data is not available for this date and shift.")
+        else:
+            st.plotly_chart(figure, use_container_width=True)
+        if not lines.empty and lines["availability_pct"].notna().any():
+            st.caption(f"Availability status thresholds: High concern < {target:g}%; Watch {target:g}%–"
+                       f"{green_target:g}%; Stable > {green_target:g}%.")
+
+    st.subheader("Top four reactive parent assets")
+    reactive = day_orders[day_orders["category"] == "Reactive"]
+    if reactive.empty:
+        st.info("No reactive work orders are available for this period.")
+    else:
+        ranking = reactive.dropna(subset=["parent_asset"]).groupby("parent_asset").agg(
+            reactive_work_orders=("wo", "nunique"),
+            reactive_labor_hours=("time_spent_hours", lambda values: values.sum(min_count=1)),
+        ).reset_index().sort_values(
+            ["reactive_work_orders", "reactive_labor_hours"], ascending=[False, False]).head(4)
+        chart_area, table_area = st.columns([3, 2])
+        with chart_area:
+            grid = st.columns(2)
+            for rank, asset in enumerate(ranking["parent_asset"], start=1):
+                with grid[(rank - 1) % 2]:
+                    st.plotly_chart(_reactive_asset_chart(reactive, asset, rank), use_container_width=True)
+        with table_area:
+            unplanned = lines.groupby("parent_asset")["unplanned_downtime_hours"].sum(min_count=1)
+            manual = (actions.drop_duplicates("parent_asset").set_index("parent_asset") if not actions.empty
+                      else pd.DataFrame(columns=["action", "owner", "due_date", "status"]))
+            matched = manual.reindex(ranking["parent_asset"].values)
+            top_table = pd.DataFrame({
+                "Parent Asset": ranking["parent_asset"].values,
+                "Unplanned DT (h)": pd.Series(ranking["parent_asset"].values).map(unplanned).values,
+                "Action": matched["action"].values,
+                "Owner": matched["owner"].values,
+                "Date": matched["due_date"].values,
+                "Status": matched["status"].values,
+            })
+            st.dataframe(top_table, hide_index=True, use_container_width=True, column_config={
+                "Unplanned DT (h)": st.column_config.NumberColumn(format="%.1f"),
+                "Action": st.column_config.TextColumn(width="large"),
+            })
+            st.caption("Action, owner, date and status come from the Daily action tracker below.")
+
+    with st.expander("Parent asset detail (FLD)"):
+        st.dataframe(lines[[
+            "parent_asset", "line_name", "availability_pct", "planned_hours", "unplanned_downtime_hours",
+            "oee_pct", "performance_pct", "fld_ftt_pct", "availability_basis",
+        ]], hide_index=True, use_container_width=True)
+
+    st.subheader("Four-week trends")
+    st.caption(f"Rolling 28 days: {trend_start:%Y-%m-%d} through {report_day:%Y-%m-%d} (inclusive). "
+               "Missing or undated reports are excluded, not counted as zero.")
+    trend_metrics, trend_downtime = daily_repository.load_daily_fld(
+        ctx.engine, department, trend_start, report_day)
+    if parent != "All parent assets":
+        line_names, _ = _mapped_aliases(mappings, parent)
+        trend_metrics = trend_metrics[trend_metrics["line_name"].map(_norm).isin(line_names)]
+        trend_downtime = trend_downtime[trend_downtime["line_name"].map(_norm).isin(line_names)]
+    if shift != "All shifts":
+        if trend_metrics["shift"].fillna("").astype(str).str.strip().ne("").any():
+            trend_metrics = trend_metrics[trend_metrics["shift"].fillna("").astype(str).str.strip() == shift]
+        else:
+            trend_metrics = trend_metrics.iloc[0:0]
+        if trend_downtime["shift"].fillna("").astype(str).str.strip().ne("").any():
+            trend_downtime = trend_downtime[
+                trend_downtime["shift"].fillna("").astype(str).str.strip() == shift]
+        else:
+            trend_downtime = trend_downtime.iloc[0:0]
+    trend_orders = orders[orders["category"].isin(["Reactive", "PM"])]
+    trend_calls = calls
+    cover = _source_coverage(history, trend_start, report_day)
+    trend, averages = _four_week_table(
+        trend_metrics, trend_downtime, trend_orders, trend_calls, cover, report_day)
+    weekly = _weekly_view(trend)
+    current_values = trend[trend["date"] == report_day].iloc[0]
+    weekly["Usable days"] = [
+        " · ".join(f"{label}: {int(pd.to_numeric(rows[column], errors='coerce').notna().sum())}/7"
+                   for label, column in (
+                       ("Availability", "Availability (%)"),
+                       ("Downtime", "Unplanned downtime (h)"),
+                       ("Fiix", "Reactive work orders"),
+                       ("Ignition", "Maintenance calls"),
+                   ))
+        for start in trend.attrs["week_starts"]
+        for rows in [trend[(trend["date"] >= start) & (trend["date"] < start + timedelta(days=7))]]
+    ]
+    summary_rows = []
+    for metric, (average, days) in averages.items():
+        current_value = current_values[metric]
+        unit = "%" if metric == "Availability (%)" else "h" if "(h)" in metric else "min" if "(min)" in metric else "count"
+        summary_rows.append({
+            "Measure": metric,
+            "Selected day": current_value,
+            "28-day average / daily average": average,
+            "Usable days": days,
+            "Unit / aggregation": "Daily average" if unit != "%" and not metric.startswith("Average ") else
+                                 "Average duration" if metric.startswith("Average ") else "Percent",
+        })
+    st.dataframe(pd.DataFrame(summary_rows), hide_index=True, use_container_width=True)
+    chart_columns = ["Availability (%)", "Unplanned downtime (h)", "Reactive work orders",
+                     "Completed PM work orders", "Maintenance calls"]
+    left, right = st.columns(2)
+    for column, measure in zip((left, right, left, right, left), chart_columns):
+        with column:
+            if weekly[measure].notna().any():
+                chart = st.line_chart if measure == "Availability (%)" else st.bar_chart
+                st.markdown(f"**{measure} by week**")
+                chart(weekly.set_index("Week")[[measure]])
+    with st.expander("Daily detail and coverage"):
+        st.dataframe(trend, hide_index=True, use_container_width=True)
+        st.caption(
+            f"Availability values use planned-hour weighting where present, otherwise a simple average of valid "
+            f"daily percentages. FLD FTT remains distinct from maintenance repair performance."
+        )
+        st.dataframe(weekly, hide_index=True, use_container_width=True)
+
+    _render_action_tracker(
+        ctx, department, report_day, lines, mappings, day_orders, day_calls,
+        day_downtime, actions, target, top_n)
+    st.caption(
+        "Maintenance summaries describe matching source records only; they do not attribute an FLD downtime event "
+        "to a work order or call. Use the browser Print command (Ctrl+P) and choose Save as PDF for the landscape "
+        "daily meeting view."
+    )

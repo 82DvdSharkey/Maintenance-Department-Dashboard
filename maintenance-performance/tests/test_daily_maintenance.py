@@ -1,0 +1,396 @@
+import json
+from datetime import date, datetime, timedelta
+
+import pandas as pd
+import pytest
+from openpyxl import Workbook
+from sqlalchemy import select
+
+from database.daily_repository import load_daily_actions, load_daily_fld, load_daily_mappings
+from database.database import PROJECT_ROOT, create_db_engine, init_db, load_settings
+from database.models import DailyActionHistory, DailyIgnitionCall, DailySourceImport, DailyWorkOrder
+from ingestion.daily_reports import (
+    assign_shift,
+    import_daily_file,
+    normalize_percent,
+    reporting_date,
+    refresh_daily_sources,
+    scan_daily_files,
+    save_asset_mappings,
+    save_daily_actions,
+    _ignition_payload,
+    _fld_payload,
+)
+from pages.daily_dashboard import NO_MATCH, _asset_activity, _four_week_table
+
+SHIFT_WINDOWS = {
+    "1st": ["07:00", "15:00"],
+    "2nd": ["15:00", "23:00"],
+    "3rd": ["23:00", "07:00"],
+}
+
+
+@pytest.mark.parametrize(("stamp", "expected"), [
+    (datetime(2026, 11, 20, 6, 59), "3rd"),
+    (datetime(2026, 11, 20, 7, 0), "1st"),
+    (datetime(2026, 11, 20, 14, 59), "1st"),
+    (datetime(2026, 11, 20, 15, 0), "2nd"),
+    (datetime(2026, 11, 20, 22, 59), "2nd"),
+    (datetime(2026, 11, 20, 23, 0), "3rd"),
+])
+def test_shift_boundaries_include_start_and_exclude_end(stamp, expected):
+    assert assign_shift(stamp, SHIFT_WINDOWS) == expected
+
+
+def test_reporting_date_assigns_pre_shift_morning_to_prior_day():
+    assert reporting_date(datetime(2026, 11, 20, 6, 59), "07:00") == date(2026, 11, 19)
+    assert reporting_date(datetime(2026, 11, 20, 7, 0), "07:00") == date(2026, 11, 20)
+
+
+@pytest.mark.parametrize(("raw", "expected"), [
+    (0.85, 85.0),
+    ("85%", 85.0),
+    (85, 85.0),
+    (None, None),
+    (-2, None),
+    (101, None),
+])
+def test_percentage_conversion_and_validation(raw, expected):
+    assert normalize_percent(raw) == expected
+
+
+def _settings():
+    fields = {
+        "line_name": "Line Name",
+        "shift": "Shift",
+        "availability": "Availability",
+        "planned_hours": "Planned Hours",
+        "downtime_hours": "Unplanned Downtime",
+        "oee": "OEE",
+        "performance": "Performance",
+        "ftt": "FTT",
+        "report_date": "Report Date",
+    }
+    return {
+        "daily_sources": {"FA": {"fld": {
+            "directory": "",
+            "patterns": ["*.csv"],
+            "sheet": "",
+            "metrics_columns": fields,
+            "downtime_columns": {
+                "line_name": "Line Name",
+                "shift": "Shift",
+                "station": "Station",
+                "category": "Category",
+                "duration_hours": "Duration Hours",
+                "report_date": "Report Date",
+            },
+        }}},
+        "daily_reporting_day_start": {"FA": "07:00"},
+    }
+
+
+def _fld_csv(path, availability, line="Line A"):
+    path.write_text(
+        "Report Date,Line Name,Shift,Availability,Planned Hours,Unplanned Downtime,OEE,Performance,FTT\n"
+        f"2026-11-20,{line},1st,{availability},8,1,80,85,90\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_reimport_replaces_corrected_rows_and_keeps_action_history(tmp_path):
+    engine = create_db_engine(":memory:")
+    init_db(engine)
+    source = _fld_csv(tmp_path / "FLD_2026-11-20.csv", "85%")
+    config = _settings()["daily_sources"]["FA"]["fld"]
+
+    first = import_daily_file(engine, "FA", "fld", source, config, _settings(), settle_seconds=0)
+    same = import_daily_file(engine, "FA", "fld", source, config, _settings(), settle_seconds=0)
+    assert first["status"] == "success"
+    assert same["status"] == "unchanged"
+
+    save_daily_actions(engine, [{
+        "department": "FA",
+        "report_date": date(2026, 11, 20),
+        "parent_asset": "Line A Press",
+        "action": "Inspect guard",
+        "owner": "Team lead",
+    }])
+    _fld_csv(source, "72%", line="Line A")
+    corrected = import_daily_file(engine, "FA", "fld", source, config, _settings(), settle_seconds=0)
+    assert corrected["status"] == "success"
+    metrics, _ = load_daily_fld(engine, "FA", date(2026, 11, 20), date(2026, 11, 20))
+    assert metrics["availability_pct"].tolist() == [72.0]
+    actions = load_daily_actions(engine, "FA", date(2026, 11, 20), date(2026, 11, 20))
+    assert actions.iloc[0]["action"] == "Inspect guard"
+    with engine.connect() as conn:
+        statuses = conn.execute(select(DailySourceImport.status)).scalars().all()
+        history_count = conn.execute(select(DailyActionHistory.history_id)).scalars().all()
+    assert statuses.count("superseded") == 1
+    assert len(history_count) == 1
+
+    source.write_text("not,a,valid,report\n1,2,3,4\n", encoding="utf-8")
+    failed = import_daily_file(engine, "FA", "fld", source, config, _settings(), settle_seconds=0)
+    assert failed["status"] == "failed"
+    metrics, _ = load_daily_fld(engine, "FA", date(2026, 11, 20), date(2026, 11, 20))
+    assert metrics["availability_pct"].tolist() == [72.0]
+
+
+def test_asset_mapping_supports_multiple_parent_assets_and_aliases():
+    engine = create_db_engine(":memory:")
+    init_db(engine)
+    save_asset_mappings(engine, "FA", [
+        {"fld_line_name": "Line A", "parent_asset": "Press 1", "aliases": "A1\nLineA"},
+        {"fld_line_name": "Line A", "parent_asset": "Press 2", "aliases": "A1"},
+    ])
+    mappings = load_daily_mappings(engine, "FA")
+    assert len(mappings) == 2
+    assert set(mappings["parent_asset"]) == {"Press 1", "Press 2"}
+    assert "A1" in mappings.iloc[0]["aliases"]
+
+
+def test_fiix_corrected_export_replaces_matching_labor_detail_without_double_counting(tmp_path):
+    settings = load_settings()
+    engine = create_db_engine(":memory:")
+    init_db(engine)
+    header = ("WO,WO Type,FF Group,TL,Parent Asset,Asset,Task Description,Task Notes Completion,"
+              "Completed By,Time Spent,Date Created,Date Completed,Status\n")
+    first = tmp_path / "Fiix_original.csv"
+    first.write_text(
+        header + "0007,Reactive,FA,0012,Press 1,Feeder,Feed fault,Initial note,Tech A,0.5,"
+        "11/20/2026 08:00,11/20/2026 09:00,Closed\n",
+        encoding="utf-8",
+    )
+    config = settings["daily_sources"]["FA"]["fiix"]
+    assert import_daily_file(engine, "FA", "fiix", first, config, settings, settle_seconds=0)["status"] == "success"
+
+    corrected = tmp_path / "Fiix_corrected.csv"
+    corrected.write_text(
+        header + "0007,Reactive,FA,0012,Press 1,Feeder,Feed fault,Corrected note,Tech A,0.5,"
+        "11/20/2026 08:00,11/20/2026 09:00,Closed\n",
+        encoding="utf-8",
+    )
+    assert import_daily_file(
+        engine, "FA", "fiix", corrected, config, settings, settle_seconds=0,
+    )["status"] == "success"
+
+    with engine.connect() as conn:
+        rows = conn.execute(select(DailyWorkOrder.wo, DailyWorkOrder.completion_notes)).all()
+    assert rows == [("0007", "Corrected note")]
+
+
+def test_ignition_counts_only_maintenance_calls(tmp_path):
+    source = tmp_path / "Ignition_2026-11-20.csv"
+    source.write_text(
+        "ID,IgnMachineName,EventDescription,TechName,CallType,CallTime,RawCallDuration\n"
+        "1,Line A,Maintenance alarm,Tech A,Maintenance,2026-11-20 08:00,600\n"
+        "2,Line A,Team leader call,Tech B,Team Leader,2026-11-20 09:00,300\n"
+        "3,Line B,Other line alarm,Tech C,Maintenance,2026-11-20 10:00,120\n",
+        encoding="utf-8",
+    )
+    config = {"columns": {
+        "call_id": "ID",
+        "line_name": "IgnMachineName",
+        "event_description": "EventDescription",
+        "technician": "TechName",
+        "call_type": "CallType",
+        "call_time": "CallTime",
+        "call_duration_seconds": "RawCallDuration",
+    }}
+
+    calls, report_day = _ignition_payload(source, config, "07:00")
+
+    assert report_day == date(2026, 11, 20)
+    assert [call["call_id"] for call in calls] == ["1", "3"]
+    assert all(call["call_type"] == "Maintenance" for call in calls)
+    assert calls[0]["call_duration_min"] == 10.0
+
+
+def test_four_week_averages_use_valid_days_and_report_coverage():
+    start = date(2026, 10, 24)
+    metrics = pd.DataFrame({
+        "report_date": pd.to_datetime([start, start + timedelta(days=1)]),
+        "availability_pct": [70.0, 90.0],
+        "planned_hours": [8.0, 8.0],
+        "unplanned_downtime_hours": [2.0, 0.0],
+    })
+    empty_downtime = pd.DataFrame(columns=["report_date", "duration_hours"])
+    work_orders = pd.DataFrame({
+        "report_date": [start, start],
+        "category": ["Reactive", "PM"],
+        "wo": ["0001", "0002"],
+        "time_spent_hours": [1.0, 2.0],
+    })
+    calls = pd.DataFrame(columns=["report_date", "record_id", "ack_duration_min",
+                                  "response_duration_min", "repair_duration_min", "call_duration_min"])
+    coverage = {
+        "fiix": {start, start + timedelta(days=1)},
+        "ignition": set(),
+    }
+    table, averages = _four_week_table(
+        metrics, empty_downtime, work_orders, calls, coverage, start + timedelta(days=27))
+    assert averages["Availability (%)"] == pytest.approx((80.0, 2))
+    assert averages["Reactive work orders"] == pytest.approx((0.5, 2))
+    assert table.loc[0, "Reactive work orders"] == 1
+    assert pd.isna(table.loc[2, "Reactive work orders"])
+
+
+def test_action_summary_matches_only_configured_parent_and_alias_records():
+    mappings = pd.DataFrame([{
+        "fld_line_name": "Line A", "parent_asset": "Press 1", "aliases": "A-ONE", "included": True,
+    }])
+    work_orders = pd.DataFrame([{
+        "wo": "0001", "parent_asset": "Press 1", "task_description": "Replace sensor",
+        "completion_notes": "Verified cycle", "sub_asset": "Sensor 3",
+    }, {
+        "wo": "0002", "parent_asset": "Other Press", "task_description": "Unrelated",
+        "completion_notes": "", "sub_asset": "",
+    }])
+    calls = pd.DataFrame([{
+        "record_id": 1, "line_name": "A-ONE", "event_description": "sensor alarm",
+    }, {
+        "record_id": 2, "line_name": "Unknown", "event_description": "unmatched",
+    }])
+    downtime = pd.DataFrame([{"line_name": "Line A", "station": "Station 1"}])
+    summary, matched_wos, matched_calls = _asset_activity(
+        "Press 1", mappings, work_orders, calls, downtime)
+    assert "1 unique work order" in summary
+    assert "Verified cycle" in summary
+    assert "Station 1" in summary
+    assert len(matched_wos) == 1 and len(matched_calls) == 1
+    no_match, _, _ = _asset_activity("Missing", mappings, work_orders, calls, downtime)
+    assert no_match == NO_MATCH
+
+
+def test_missing_reports_are_not_silently_discovered_as_activity():
+    settings = {"daily_sources": {"FA": {"fld": {"directory": "", "patterns": ["*.csv"]}}}}
+    from ingestion.daily_reports import scan_daily_files
+
+    assert scan_daily_files(settings) == []
+
+
+def test_inaccessible_source_folder_is_recorded_as_a_failure(tmp_path):
+    settings = {
+        "daily_sources": {
+            "FA": {"fld": {"directory": str(tmp_path / "unavailable"), "patterns": ["*.csv"]}},
+        },
+    }
+    engine = create_db_engine(":memory:")
+    init_db(engine)
+
+    outcomes = refresh_daily_sources(engine, settings, settle_seconds=0)
+
+    assert len(outcomes) == 1
+    assert outcomes[0]["status"] == "failed"
+    assert "not accessible" in outcomes[0]["error"]
+
+
+def test_fld_adjacent_tables_are_parsed_independently(tmp_path):
+    path = tmp_path / "SAMPLE_ONLY_FLD_2026-11-20.xlsx"
+    workbook = Workbook()
+    performance = workbook.active
+    performance.title = "FLD Daily Report"
+    performance.append([
+        "Report Date", "Line Name", "Shift", "Availability", "Planned Operating Hours",
+        "Unplanned Downtime", "OEE", "Performance", "FTT", None,
+        "Report Date", "Line Name", "Shift", "Station", "Downtime Category", "Duration (Hours)",
+    ])
+    performance.append([
+        "2026-11-20", "Line A", "1st", "81%", 8, 1.1, "75%", "90%", "95%", None,
+        "2026-11-20", "Line B", "2nd", "Station B", "Sample stop", 0.4,
+    ])
+    performance.append([
+        "2026-11-20", "Line B", "2nd", "92%", 8, 0.4, "86%", "95%", "98%",
+    ])
+    daily = workbook.create_sheet("Daily Performance")
+    daily.append(["Report Date", "Line Name", "Shift", "Availability", "Planned Operating Hours"])
+    daily.append(["2026-11-20", "Line C", "3rd", "88%", 7])
+    workbook.save(path)
+
+    config = _settings()["daily_sources"]["FA"]["fld"]
+    config["sheet"] = "FLD Daily Report, Daily Performance"
+    config["line_names"] = ["line b", "LINE C"]
+    metrics, downtime, report_day = _fld_payload(path, config)
+    assert report_day == date(2026, 11, 20)
+    assert [row["line_name"] for row in metrics] == ["Line B", "Line C"]
+    assert len(downtime) == 1
+    assert downtime[0]["line_name"] == "Line B"
+    assert downtime[0]["duration_hours"] == 0.4
+
+
+def test_fld_scans_recursive_availability_and_downtime_folders(tmp_path):
+    availability = tmp_path / "2026" / "November" / "Availability"
+    downtime = tmp_path / "2026" / "November" / "DT"
+    availability.mkdir(parents=True)
+    downtime.mkdir(parents=True)
+    availability_report = availability / "availability.csv"
+    downtime_report = downtime / "downtime.csv"
+    availability_report.write_text("data", encoding="utf-8")
+    downtime_report.write_text("data", encoding="utf-8")
+    settings = _settings()
+    settings["daily_sources"]["FA"]["fld"].update(
+        directory=str(tmp_path),
+        patterns=[r"**\Availability\*.csv", r"**\DT\*.csv"],
+    )
+
+    files = scan_daily_files(settings)
+
+    assert {item[2] for item in files} == {availability_report, downtime_report}
+
+
+def test_load_settings_merges_department_fld_config_with_default_sources(tmp_path):
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps({
+        "daily_sources": {
+            "FA": {"fld": {
+                "directory": r"G:\Maintenance\FLD",
+                "line_names": ["Line A"],
+            }},
+        },
+    }), encoding="utf-8")
+
+    settings = load_settings(path)
+
+    assert settings["daily_sources"]["FA"]["fld"]["directory"] == r"G:\Maintenance\FLD"
+    assert settings["daily_sources"]["FA"]["fld"]["line_names"] == ["Line A"]
+    assert settings["daily_sources"]["FA"]["fld"]["metrics_columns"]
+    assert settings["daily_sources"]["FA"]["fiix"]["columns"]
+    assert settings["daily_sources"]["SMT"]["fld"]["directory"] == ""
+
+
+def test_builtin_sample_data_imports_for_both_departments():
+    settings = load_settings()
+    for department in ("FA", "SMT"):
+        for source in ("fld", "fiix", "ignition"):
+            settings["daily_sources"][department][source]["directory"] = str(
+                PROJECT_ROOT / "sample-data" / department / source)
+            settings["daily_sources"][department][source]["patterns"] = ["*.csv", "*/*.csv"]
+        sample_lines = [
+            f"Sample {department} Line 1",
+            f"Sample {department} Line 2",
+        ]
+        settings["daily_sources"][department]["fld"]["line_names"] = sample_lines
+        settings["daily_sources"][department]["ignition"]["line_names"] = sample_lines
+    engine = create_db_engine(":memory:")
+    init_db(engine)
+
+    outcomes = refresh_daily_sources(engine, settings, settle_seconds=0)
+
+    assert len(outcomes) == 8
+    assert all(outcome["status"] == "success" for outcome in outcomes)
+    fa_metrics, _ = load_daily_fld(engine, "FA", date(2026, 11, 20), date(2026, 11, 20))
+    assert len(fa_metrics) == 2
+    with engine.connect() as conn:
+        identifiers = conn.execute(
+            select(DailyWorkOrder.tl).where(DailyWorkOrder.department == "FA")
+        ).scalars().all()
+        work_order_count = conn.execute(
+            select(DailyWorkOrder.wo).where(DailyWorkOrder.department == "FA")
+        ).scalars().all()
+        durations = conn.execute(
+            select(DailyIgnitionCall.call_duration_min).where(DailyIgnitionCall.department == "FA")
+        ).scalars().all()
+    assert "0001" in identifiers
+    assert len(work_order_count) == 3
+    assert durations == [15.0]

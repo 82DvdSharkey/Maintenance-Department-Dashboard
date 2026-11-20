@@ -1,0 +1,4 @@
+WO,WO Type,FF Group,TL,Parent Asset,Asset,Task Description,Task Notes Completion,Completed By,Time Spent,Date Created,Date Completed,Status
+SAMPLE-FA-001,Reactive-Sample,FA,0001,Sample FA Press 1,Sample feeder,Sample intermittent stop,Sample inspection performed,Sample Technician A,0.5,11/20/2026 08:00,11/20/2026 09:00,Closed
+SAMPLE-FA-001,Reactive-Sample,FA,0001,Sample FA Press 1,Sample feeder,Sample intermittent stop,Sample cycle verified,Sample Technician B,0.4,11/20/2026 08:00,11/20/2026 09:00,Closed
+SAMPLE-FA-002,Preventative (PM),FA,0002,Sample FA Press 2,Sample drive,Sample scheduled inspection,Sample checklist completed,Sample Technician A,0.7,11/20/2026 09:00,11/20/2026 10:00,Closed

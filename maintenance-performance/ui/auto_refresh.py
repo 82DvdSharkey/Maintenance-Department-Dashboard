@@ -1,41 +1,72 @@
-"""Periodic background scan of the source folders while the dashboard is open."""
+"""Background source scanning and browser-side data-version refresh."""
 from __future__ import annotations
 
+import threading
 import time
 from datetime import datetime
 
 import streamlit as st
 from sqlalchemy.engine import Engine
 
-from database.database import get_app_settings, get_data_version
-from ingestion.file_manager import REFRESH_LOCK, refresh_weekly_data
+from database.database import get_app_settings, get_data_version, load_settings
+from ingestion.daily_reports import refresh_daily_sources
+from ingestion.file_manager import refresh_weekly_data
 
 CHECK_SECONDS = 60
+_THREAD_LOCK = threading.Lock()
+_THREAD: threading.Thread | None = None
+_STATE = {"last_scan": 0.0, "last_result": "pending", "last_error": ""}
 
 
-@st.cache_resource
-def _scan_state() -> dict:
-    # Shared by all browser sessions so only one scan runs per interval.
-    return {"last_scan": 0.0, "last_result": None}
+def _scan_loop(engine: Engine) -> None:
+    while True:
+        settings = get_app_settings(engine)
+        interval = int(settings.get("auto_refresh_minutes", 15) or 0)
+        now = time.monotonic()
+        if interval and now - _STATE["last_scan"] >= interval * 60:
+            _STATE["last_scan"] = now
+            try:
+                configured_sources = load_settings()
+                weekly = refresh_weekly_data(engine, configured_sources)
+                daily = refresh_daily_sources(engine, configured_sources)
+                failed = sum(item.status == "failed" for item in weekly) + sum(
+                    item.get("status") == "failed" for item in daily)
+                changed = sum(item.status == "success" for item in weekly) + sum(
+                    item.get("status") == "success" for item in daily)
+                _STATE["last_result"] = (
+                    f"{datetime.now():%Y-%m-%d %H:%M} · {changed} file(s) imported"
+                    + (f", {failed} failed" if failed else "")
+                )
+                _STATE["last_error"] = ""
+            except Exception as exc:
+                _STATE["last_error"] = f"{type(exc).__name__}: {exc}"
+                _STATE["last_result"] = f"{datetime.now():%Y-%m-%d %H:%M} · scan failed"
+        time.sleep(5 if not interval else min(60, max(5, interval * 60 - (time.monotonic() - _STATE["last_scan"]))))
+
+
+def ensure_background_importer(engine: Engine) -> None:
+    """Start one server-process worker; imports continue when no browser is connected."""
+    global _THREAD
+    with _THREAD_LOCK:
+        if _THREAD is not None and _THREAD.is_alive():
+            return
+        _THREAD = threading.Thread(
+            target=_scan_loop,
+            args=(engine,),
+            name="maintenance-report-importer",
+            daemon=True,
+        )
+        _THREAD.start()
 
 
 @st.fragment(run_every=CHECK_SECONDS)
 def auto_refresh(engine: Engine, settings: dict, loaded_version: int) -> None:
-    interval = float(get_app_settings(engine).get("auto_refresh_minutes", 60) or 0)
-    state = _scan_state()
-    if interval > 0 and time.time() - state["last_scan"] >= interval * 60 and not REFRESH_LOCK.locked():
-        state["last_scan"] = time.time()
-        outcomes = refresh_weekly_data(engine, settings)
-        inserted = sum(o.inserted for o in outcomes)
-        failed = sum(o.status == "failed" for o in outcomes)
-        state["last_result"] = (f"{datetime.now():%H:%M} · {len(outcomes)} new file(s), {inserted:,} records"
-                                + (f", {failed} failed" if failed else ""))
-
+    interval = int(get_app_settings(engine).get("auto_refresh_minutes", 15) or 0)
+    if _STATE["last_error"]:
+        st.warning(f"Background import error: {_STATE['last_error']}")
     if get_data_version(engine) != loaded_version:
         st.rerun(scope="app")
-
-    if interval > 0:
-        last = state["last_result"] or "pending"
-        st.caption(f":material/schedule: Auto-scan every {interval:g} min · Last: {last}")
+    if interval:
+        st.caption(f":material/schedule: Background scan every {interval} min · Last: {_STATE['last_result']}")
     else:
-        st.caption(":material/schedule: Auto-scan off (Administration → Data Sources)")
+        st.caption(":material/schedule: Background scanning is off (Administration → Data Sources)")
