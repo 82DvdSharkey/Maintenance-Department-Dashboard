@@ -262,6 +262,24 @@ class DailyActionHistory(Base):
     __table_args__ = (Index("ix_daily_action_history_action", "action_id", "saved_at"),)
 
 
+class DailyManualShiftAvailability(Base):
+    """Manually entered availability per department, report date and shift; used where FLD lacks shift data."""
+
+    __tablename__ = "daily_manual_shift_availability"
+
+    record_id = Column(Integer, primary_key=True, autoincrement=True)
+    department = Column(String, nullable=False)
+    report_date = Column(Date, nullable=False)
+    shift = Column(String, nullable=False)
+    availability_pct = Column(Float, nullable=False)
+    comments = Column(Text)
+    updated_at = Column(DateTime, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("department", "report_date", "shift", name="uq_daily_manual_shift_availability"),
+    )
+
+
 class FiixWorkOrder(Base):
     __tablename__ = "fiix_work_orders"
 

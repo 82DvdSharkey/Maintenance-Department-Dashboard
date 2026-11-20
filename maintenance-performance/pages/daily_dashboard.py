@@ -637,6 +637,7 @@ def _shift_availability_tiles(
     target: float,
     green_target: float,
     colors: dict[str, str],
+    manual: dict[str, float],
 ) -> None:
     st.markdown("**Availability by shift**")
     for column, name in zip(st.columns(3), SHIFT_NAMES):
@@ -644,6 +645,8 @@ def _shift_availability_tiles(
         if not metrics.empty and "shift" in metrics:
             rows = metrics[metrics["shift"].fillna("").astype(str).str.strip() == name]
             value = _percent_average(rows, "availability_pct")[0] if not rows.empty else None
+        if value is None:
+            value = manual.get(name)
         if value is None:
             background, text = "#6b7280", "Not available"
         else:
@@ -956,6 +959,8 @@ def render(ctx) -> None:
         day_downtime = downtime_all[downtime_all["report_date"].dt.date == report_day]
     else:
         day_downtime = downtime_all
+    manual_shift_rows = daily_repository.load_manual_shift_availability(ctx.engine, department, report_day, report_day)
+    manual_by_shift = {row.shift: float(row.availability_pct) for row in manual_shift_rows.itertuples()}
     lines = _line_metrics(day_metrics, day_downtime, mappings, shift)
 
     parent_options = sorted(lines["parent_asset"].dropna().unique()) if not lines.empty else []
@@ -1004,6 +1009,12 @@ def render(ctx) -> None:
         total_downtime = total_downtime[total_downtime["line_name"].map(_norm).isin(metric_lines)]
     fld_availability, availability_basis = (
         _percent_average(total_metrics, "availability_pct") if not total_metrics.empty else (None, ""))
+    availability_value = fld_availability if fld_shift_available else None
+    manual_shift_value = (manual_by_shift.get(shift)
+                          if shift != "All shifts" and parent == "All parent assets" else None)
+    availability_is_manual = availability_value is None and manual_shift_value is not None
+    if availability_is_manual:
+        availability_value = manual_shift_value
     if not total_downtime.empty and total_downtime["duration_hours"].notna().any():
         downtime_value = pd.to_numeric(total_downtime["duration_hours"], errors="coerce").sum(min_count=1)
     elif not total_metrics.empty and total_metrics["unplanned_downtime_hours"].notna().any():
@@ -1038,7 +1049,7 @@ def render(ctx) -> None:
         values = pd.to_numeric(day_calls[column], errors="coerce").dropna() if not day_calls.empty else pd.Series(dtype=float)
         duration_measures.append((title, float(values.mean()) if not values.empty else None))
     metrics_cards = [
-        ("Availability", fld_availability if fld_shift_available else None, "%"),
+        ("Availability", availability_value, "%"),
         ("Unplanned downtime", downtime_value, "h"),
         ("Reactive work orders", fiix_count, "count"),
         ("PM work orders completed", pm_count, "count"),
@@ -1049,7 +1060,10 @@ def render(ctx) -> None:
     st.caption(f"Selected period: {report_day:%A, %B %d, %Y} · {shift} · "
                f"{parent if parent != 'All parent assets' else 'All parent assets'}")
     st.caption("FLD FTT is shown as a production measure; it is not maintenance first-time-fix performance.")
-    if shift != "All shifts" and not fld_shift_available:
+    if availability_is_manual:
+        st.info(f"{shift} shift availability is the manual value entered on the Data Entry tab "
+                "because FLD has no shift-level availability for this day.")
+    elif shift != "All shifts" and not fld_shift_available:
         st.warning("FLD availability is available only as a daily value; shift-level availability is unavailable.")
     card_columns = st.columns(4)
     for index, (label, value, unit) in enumerate(metrics_cards):
@@ -1092,7 +1106,7 @@ def render(ctx) -> None:
 
     actions = daily_repository.load_daily_actions(ctx.engine, department, report_day, report_day)
     st.header(f"{department} Maintenance Call Dashboard")
-    _shift_availability_tiles(day_metrics, target, green_target, availability_colors)
+    _shift_availability_tiles(day_metrics, target, green_target, availability_colors, manual_by_shift)
 
     chart_left, chart_right = st.columns(2)
     with chart_left:

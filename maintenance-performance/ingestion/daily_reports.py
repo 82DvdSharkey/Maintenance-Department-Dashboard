@@ -23,6 +23,7 @@ from database.models import (
     DailyFLDMetric,
     DailyIgnitionCall,
     DailyActionHistory,
+    DailyManualShiftAvailability,
     DailySourceImport,
     DailyWorkOrder,
 )
@@ -30,6 +31,7 @@ from utils.validation import ValidationError, to_hours
 
 DAILY_SOURCES = ("fld", "fiix", "ignition")
 DEPARTMENTS = ("FA", "SMT")
+DAILY_SHIFTS = ("1st", "2nd", "3rd")
 IMPORT_LOCK = threading.Lock()
 
 
@@ -728,6 +730,44 @@ def refresh_daily_sources(engine: Engine, settings: dict, settle_seconds: float 
         return outcomes
     finally:
         IMPORT_LOCK.release()
+
+
+def save_manual_shift_availability(
+    engine: Engine, department: str, report_day: date, rows: list[dict[str, Any]],
+) -> int:
+    """Save manual shift availability for one department and day; a blank value clears that shift's entry."""
+    if department not in DEPARTMENTS:
+        raise ValueError(f"Unknown department: {department}")
+    now = datetime.now()
+    saved = 0
+    with engine.begin() as conn:
+        for row in rows:
+            shift = _clean(row.get("shift"))
+            if shift not in DAILY_SHIFTS:
+                raise ValueError(f"Unknown shift: {shift}")
+            key = (
+                DailyManualShiftAvailability.department == department,
+                DailyManualShiftAvailability.report_date == report_day,
+                DailyManualShiftAvailability.shift == shift,
+            )
+            existing = conn.execute(select(DailyManualShiftAvailability.record_id).where(*key)).scalar()
+            value = row.get("availability_pct")
+            if value is None or pd.isna(value):
+                if existing is not None:
+                    conn.execute(delete(DailyManualShiftAvailability).where(*key))
+                continue
+            value = float(value)
+            if not 0 <= value <= 100:
+                raise ValueError(f"{shift} shift availability must be between 0 and 100 (got {value:g}).")
+            values = {"availability_pct": value, "comments": _clean(row.get("comments")), "updated_at": now}
+            if existing is None:
+                conn.execute(DailyManualShiftAvailability.__table__.insert().values(
+                    department=department, report_date=report_day, shift=shift, **values))
+            else:
+                conn.execute(update(DailyManualShiftAvailability).where(*key).values(**values))
+            saved += 1
+    bump_data_version(engine)
+    return saved
 
 
 def save_asset_mappings(engine: Engine, department: str, rows: list[dict[str, Any]]) -> None:

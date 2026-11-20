@@ -6,7 +6,12 @@ import pytest
 from openpyxl import Workbook
 from sqlalchemy import select
 
-from database.daily_repository import load_daily_actions, load_daily_fld, load_daily_mappings
+from database.daily_repository import (
+    load_daily_actions,
+    load_daily_fld,
+    load_daily_mappings,
+    load_manual_shift_availability,
+)
 from database.database import PROJECT_ROOT, create_db_engine, init_db, load_settings
 from database.models import DailyActionHistory, DailyIgnitionCall, DailySourceImport, DailyWorkOrder
 from ingestion.daily_reports import (
@@ -18,6 +23,7 @@ from ingestion.daily_reports import (
     scan_daily_files,
     save_asset_mappings,
     save_daily_actions,
+    save_manual_shift_availability,
     _ignition_payload,
     _fiix_payload,
     _fld_payload,
@@ -57,6 +63,36 @@ def test_reporting_date_assigns_third_shift_to_the_day_it_ends_on():
     assert reporting_date(datetime(2026, 11, 19, 6, 59), "23:00") == date(2026, 11, 19)
     assert reporting_date(datetime(2026, 11, 19, 13, 0), "23:00") == date(2026, 11, 19)
     assert reporting_date(datetime(2026, 11, 19, 22, 59), "23:00") == date(2026, 11, 19)
+
+
+def test_manual_shift_availability_saves_overwrites_clears_and_validates():
+    engine = create_db_engine(":memory:")
+    init_db(engine)
+    day = date(2026, 11, 19)
+    assert save_manual_shift_availability(engine, "FA", day, [
+        {"shift": "1st", "availability_pct": 80.0, "comments": "first"},
+        {"shift": "2nd", "availability_pct": None, "comments": ""},
+    ]) == 1
+    save_manual_shift_availability(engine, "FA", day, [{"shift": "1st", "availability_pct": 85.5, "comments": "fixed"}])
+    saved = load_manual_shift_availability(engine, "FA", day, day)
+    assert saved.set_index("shift")["availability_pct"].to_dict() == {"1st": 85.5}
+
+    save_manual_shift_availability(engine, "FA", day, [{"shift": "1st", "availability_pct": None, "comments": ""}])
+    assert load_manual_shift_availability(engine, "FA", day, day).empty
+
+    with pytest.raises(ValueError):
+        save_manual_shift_availability(engine, "FA", day, [{"shift": "1st", "availability_pct": 101.0}])
+    with pytest.raises(ValueError):
+        save_manual_shift_availability(engine, "FA", day, [{"shift": "4th", "availability_pct": 50.0}])
+
+
+def test_manual_shift_availability_is_scoped_to_department_and_date():
+    engine = create_db_engine(":memory:")
+    init_db(engine)
+    save_manual_shift_availability(engine, "SMT", date(2026, 11, 19), [{"shift": "3rd", "availability_pct": 60.0}])
+    assert load_manual_shift_availability(engine, "FA", date(2026, 11, 19), date(2026, 11, 19)).empty
+    assert load_manual_shift_availability(engine, "SMT", date(2026, 11, 18), date(2026, 11, 18)).empty
+    assert len(load_manual_shift_availability(engine, "SMT", date(2026, 11, 19), date(2026, 11, 19))) == 1
 
 
 def test_shift_chart_excludes_other_work_order_types():

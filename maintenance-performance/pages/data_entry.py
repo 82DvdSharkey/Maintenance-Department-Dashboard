@@ -7,6 +7,8 @@ import pandas as pd
 import streamlit as st
 
 from database import repository as repo
+from database.daily_repository import load_manual_shift_availability
+from ingestion.daily_reports import DAILY_SHIFTS, DEPARTMENTS, save_manual_shift_availability
 from kpi.labor_efficiency import total_hours_worked
 from kpi.pm_completion import pm_completion_pct
 from ui.page_password import protected_screen
@@ -23,7 +25,7 @@ PM_CSV = {"Area": "area", "Open": "pm_open", "Closed": "pm_closed", "Comments": 
 @protected_screen
 def render(ctx) -> None:
     st.title("Data Entry")
-    t1, t2 = st.tabs(["Dayforce Hours Worked", "PM Open vs Closed"])
+    t1, t2, t3 = st.tabs(["Dayforce Hours Worked", "PM Open vs Closed", "Shift Availability"])
     with t1:
         if ctx.base.technicians.empty:
             st.warning("Add technicians in Administration → Technicians before entering hours.")
@@ -31,6 +33,8 @@ def render(ctx) -> None:
             _dayforce_entry(ctx)
     with t2:
         _pm_entry(ctx)
+    with t3:
+        _shift_availability_entry(ctx)
 
 
 def _week_picker(ctx, prefix: str) -> tuple[int, int]:
@@ -273,6 +277,39 @@ def _pm_entry(ctx) -> None:
                 row = {dst: r.get(src) for src, dst in PM_CSV.items() if src in r}
                 rows_by_week.setdefault((int(r["Year"]), int(r["CalendarWeek"])), []).append(row)
             _import_weeks(rows_by_week, lambda y, w, rows: repo.save_pm_status_week(ctx.engine, y, w, rows))
+
+
+# ---------- Shift Availability ----------
+
+@protected_screen
+def _shift_availability_entry(ctx) -> None:
+    st.caption("Manual availability (%) per shift for the Daily Maintenance Dashboard. The dashboard uses these values "
+               "only where FLD has no shift-level availability for that day. Clear a value and save to remove it.")
+    c1, c2, _ = st.columns([1, 1, 2])
+    report_day = c1.date_input("Report date", value=date.today(), key="shift_avail_date")
+    department = c2.segmented_control("Department", list(DEPARTMENTS), default="FA", key="shift_avail_department") or "FA"
+
+    existing = load_manual_shift_availability(ctx.engine, department, report_day, report_day)
+    grid = pd.DataFrame({"shift": list(DAILY_SHIFTS)}).merge(
+        existing[["shift", "availability_pct", "comments"]], on="shift", how="left")
+    grid["availability_pct"] = pd.to_numeric(grid["availability_pct"], errors="coerce").astype("float64")
+    grid["comments"] = grid["comments"].astype("object")
+    edited = st.data_editor(
+        grid, hide_index=True,
+        key=f"shift_avail_editor_{department}_{report_day}_{st.session_state.get('entry_nonce', 0)}",
+        column_config={
+            "shift": st.column_config.TextColumn("Shift", disabled=True),
+            "availability_pct": st.column_config.NumberColumn(
+                "Availability (%)", min_value=0.0, max_value=100.0, step=0.1, format="%.1f"),
+            "comments": st.column_config.TextColumn("Comments"),
+        },
+    )
+    if st.button("Save", type="primary", key="shift_avail_save", icon=":material/save:"):
+        try:
+            n = save_manual_shift_availability(ctx.engine, department, report_day, edited.to_dict("records"))
+            _done(f"Saved {n} shift value(s) for {department} on {report_day:%Y-%m-%d}.")
+        except ValueError as exc:
+            st.error(str(exc))
 
 
 # ---------- CSV helpers ----------

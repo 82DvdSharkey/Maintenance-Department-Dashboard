@@ -70,6 +70,17 @@ def load_daily_actions(engine: Engine, department: str, start: date, end: date) 
     )
 
 
+def load_manual_shift_availability(engine: Engine, department: str, start: date, end: date) -> pd.DataFrame:
+    return read_df(
+        engine,
+        """SELECT * FROM daily_manual_shift_availability
+           WHERE department=:department AND report_date BETWEEN :start AND :end
+           ORDER BY report_date, shift""",
+        {"department": department, "start": start.isoformat(), "end": end.isoformat()},
+        parse_dates=["report_date"],
+    )
+
+
 def load_daily_import_history(engine: Engine, department: str | None = None) -> pd.DataFrame:
     condition = "WHERE department=:department" if department else ""
     params = {"department": department} if department else {}
