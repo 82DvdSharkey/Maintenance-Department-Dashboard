@@ -389,6 +389,164 @@ def _latest_source_rows(history: pd.DataFrame) -> pd.DataFrame:
     return current.sort_values("imported_at").groupby("source", as_index=False).tail(1)
 
 
+IMPACT_WINDOW_DAYS = 14
+ASSET_TREND_COLUMNS = [
+    "Parent asset", "Availability (%)", "Unplanned downtime (h)", "Reactive work orders",
+    "Completed PM work orders", "Reactive labor (h)", "Maintenance calls", "FLD days", "Actions in period",
+]
+
+
+def _filter_shift(frame: pd.DataFrame, shift: str, column: str = "shift") -> pd.DataFrame:
+    if shift == "All shifts" or frame.empty:
+        return frame
+    values = frame[column].fillna("").astype(str).str.strip()
+    if not values.ne("").any():
+        return frame.iloc[0:0]
+    return frame[values == shift]
+
+
+def _in_window(frame: pd.DataFrame, column: str, start: date, end: date) -> pd.DataFrame:
+    if frame.empty:
+        return frame
+    dates = pd.to_datetime(frame[column], errors="coerce").dt.date
+    return frame[dates.map(lambda value: pd.notna(value) and start <= value <= end)].copy()
+
+
+def _number(value) -> float | None:
+    return float(value) if value is not None and pd.notna(value) else None
+
+
+def _per_day(total: float | None, days: int) -> float | None:
+    return total / days if total is not None and days else None
+
+
+def _change(after: float | None, before: float | None) -> float | None:
+    return after - before if after is not None and before is not None else None
+
+
+def _covered_days(coverage: dict[str, set[date]], source: str, start: date, end: date) -> int:
+    return sum(1 for day in coverage.get(source, set()) if start <= day <= end)
+
+
+def _parent_assets(mappings: pd.DataFrame) -> list[str]:
+    if mappings.empty:
+        return []
+    included = mappings[mappings["included"].fillna(False).astype(bool)]
+    return sorted(set(included["parent_asset"].dropna().astype(str)))
+
+
+def _asset_window_measures(
+    asset: str,
+    mappings: pd.DataFrame,
+    metrics: pd.DataFrame,
+    downtime: pd.DataFrame,
+    orders: pd.DataFrame,
+    calls: pd.DataFrame,
+    start: date,
+    end: date,
+) -> dict:
+    """Measures for one parent asset over an inclusive date window, using its mapped FLD lines and aliases."""
+    lines, aliases = _mapped_aliases(mappings, asset)
+    fld = _in_window(metrics[metrics["line_name"].map(_norm).isin(lines)], "report_date", start, end)
+    fld_downtime = _in_window(downtime[downtime["line_name"].map(_norm).isin(lines)], "report_date", start, end)
+    asset_orders = _in_window(orders[orders["parent_asset"].map(_norm) == _norm(asset)], "report_date", start, end)
+    asset_calls = _in_window(calls[calls["line_name"].map(_norm).isin(aliases)], "report_date", start, end)
+    downtime_total = None
+    if not fld_downtime.empty:
+        downtime_total = _number(pd.to_numeric(fld_downtime["duration_hours"], errors="coerce").sum(min_count=1))
+    if downtime_total is None and not fld.empty:
+        downtime_total = _number(pd.to_numeric(fld["unplanned_downtime_hours"], errors="coerce").sum(min_count=1))
+    reactive = asset_orders[asset_orders["category"] == "Reactive"]
+    pm = asset_orders[asset_orders["category"] == "PM"]
+    return {
+        "availability": _percent_average(fld, "availability_pct")[0] if not fld.empty else None,
+        "downtime": downtime_total,
+        "usable_days": int(pd.to_datetime(fld["report_date"], errors="coerce").dt.date.nunique()) if not fld.empty else 0,
+        "reactive": int(reactive["wo"].nunique()),
+        "pm": int(pm["wo"].nunique()),
+        "labor": _number(pd.to_numeric(reactive["time_spent_hours"], errors="coerce").sum(min_count=1)),
+        "calls": int(asset_calls["record_id"].nunique()),
+    }
+
+
+def _asset_trend_table(
+    asset_names: list[str],
+    mappings: pd.DataFrame,
+    metrics: pd.DataFrame,
+    downtime: pd.DataFrame,
+    orders: pd.DataFrame,
+    calls: pd.DataFrame,
+    actions: pd.DataFrame,
+    start: date,
+    end: date,
+) -> pd.DataFrame:
+    actions_in_period = _in_window(actions, "report_date", start, end) if not actions.empty else actions
+    rows = []
+    for asset in asset_names:
+        measures = _asset_window_measures(asset, mappings, metrics, downtime, orders, calls, start, end)
+        action_count = (int((actions_in_period["parent_asset"].map(_norm) == _norm(asset)).sum())
+                        if not actions_in_period.empty else 0)
+        rows.append({
+            "Parent asset": asset,
+            "Availability (%)": measures["availability"],
+            "Unplanned downtime (h)": measures["downtime"],
+            "Reactive work orders": measures["reactive"],
+            "Completed PM work orders": measures["pm"],
+            "Reactive labor (h)": measures["labor"],
+            "Maintenance calls": measures["calls"],
+            "FLD days": measures["usable_days"],
+            "Actions in period": action_count,
+        })
+    return pd.DataFrame(rows, columns=ASSET_TREND_COLUMNS)
+
+
+def _action_impact_row(
+    asset: str,
+    action_date: date,
+    report_day: date,
+    mappings: pd.DataFrame,
+    metrics: pd.DataFrame,
+    downtime: pd.DataFrame,
+    orders: pd.DataFrame,
+    calls: pd.DataFrame,
+    coverage: dict[str, set[date]],
+) -> dict:
+    before_start = action_date - timedelta(days=IMPACT_WINDOW_DAYS)
+    before_end = action_date - timedelta(days=1)
+    after_end = min(action_date + timedelta(days=IMPACT_WINDOW_DAYS - 1), report_day)
+    before = _asset_window_measures(asset, mappings, metrics, downtime, orders, calls, before_start, before_end)
+    after = _asset_window_measures(asset, mappings, metrics, downtime, orders, calls, action_date, after_end)
+    fiix_before = _covered_days(coverage, "fiix", before_start, before_end)
+    fiix_after = _covered_days(coverage, "fiix", action_date, after_end)
+    ignition_before = _covered_days(coverage, "ignition", before_start, before_end)
+    ignition_after = _covered_days(coverage, "ignition", action_date, after_end)
+    downtime_before = _per_day(before["downtime"], before["usable_days"])
+    downtime_after = _per_day(after["downtime"], after["usable_days"])
+    reactive_before = _per_day(before["reactive"], fiix_before)
+    reactive_after = _per_day(after["reactive"], fiix_after)
+    calls_before = _per_day(before["calls"], ignition_before)
+    calls_after = _per_day(after["calls"], ignition_after)
+    return {
+        "Availability before (%)": before["availability"],
+        "Availability after (%)": after["availability"],
+        "Availability change (pts)": _change(after["availability"], before["availability"]),
+        "Downtime/day before (h)": downtime_before,
+        "Downtime/day after (h)": downtime_after,
+        "Downtime/day change (h)": _change(downtime_after, downtime_before),
+        "Reactive WO/day before": reactive_before,
+        "Reactive WO/day after": reactive_after,
+        "Reactive WO/day change": _change(reactive_after, reactive_before),
+        "Calls/day before": calls_before,
+        "Calls/day after": calls_after,
+        "FLD days before": before["usable_days"],
+        "FLD days after": after["usable_days"],
+    }
+
+
+def _numeric_config(columns) -> dict:
+    return {name: st.column_config.NumberColumn(format="%.1f") for name in columns}
+
+
 SHIFT_NAMES = ["1st", "2nd", "3rd"]
 CHART_CATEGORY_COLORS = {
     "Changeover": "#1f5c7a",
@@ -932,72 +1090,118 @@ def render(ctx) -> None:
             "oee_pct", "performance_pct", "fld_ftt_pct", "availability_basis",
         ]], hide_index=True, use_container_width=True)
 
-    st.subheader("Four-week trends")
+    st.subheader("Four-week trends by parent asset")
     st.caption(f"Rolling 28 days: {trend_start:%Y-%m-%d} through {report_day:%Y-%m-%d} (inclusive). "
                "Missing or undated reports are excluded, not counted as zero.")
-    trend_metrics, trend_downtime = daily_repository.load_daily_fld(
-        ctx.engine, department, trend_start, report_day)
+    actions_all = daily_repository.load_daily_actions(ctx.engine, department, date(2000, 1, 1), report_day)
+    action_dates = [value.date() for value in actions_all["report_date"].dropna()] if not actions_all.empty else []
+    history_start = min([trend_start, *(value - timedelta(days=IMPACT_WINDOW_DAYS) for value in action_dates)])
+    hist_metrics, hist_downtime = daily_repository.load_daily_fld(ctx.engine, department, history_start, report_day)
+    hist_metrics = _filter_shift(hist_metrics, shift)
+    hist_downtime = _filter_shift(hist_downtime, shift)
+    hist_orders = _add_reporting_fields(
+        daily_repository.load_daily_work_orders(ctx.engine, department, history_start - timedelta(days=1), report_day),
+        "date_completed", day_start, shift_windows)
+    hist_orders = _filter_shift(_in_window(hist_orders, "report_date", history_start, report_day), shift)
+    hist_orders = hist_orders.assign(category=hist_orders["wo_type"].map(
+        lambda value: _work_order_category(value, reactive_prefixes, pm_terms)))
+    hist_calls = _add_reporting_fields(
+        daily_repository.load_daily_calls(ctx.engine, department, history_start - timedelta(days=1), report_day),
+        "call_time", day_start, shift_windows)
+    hist_calls = _filter_shift(_in_window(hist_calls, "report_date", history_start, report_day), shift)
+    coverage_all = _source_coverage(history, history_start, report_day)
+
+    asset_names = _parent_assets(mappings)
     if parent != "All parent assets":
-        line_names, _ = _mapped_aliases(mappings, parent)
-        trend_metrics = trend_metrics[trend_metrics["line_name"].map(_norm).isin(line_names)]
-        trend_downtime = trend_downtime[trend_downtime["line_name"].map(_norm).isin(line_names)]
-    if shift != "All shifts":
-        if trend_metrics["shift"].fillna("").astype(str).str.strip().ne("").any():
-            trend_metrics = trend_metrics[trend_metrics["shift"].fillna("").astype(str).str.strip() == shift]
-        else:
-            trend_metrics = trend_metrics.iloc[0:0]
-        if trend_downtime["shift"].fillna("").astype(str).str.strip().ne("").any():
-            trend_downtime = trend_downtime[
-                trend_downtime["shift"].fillna("").astype(str).str.strip() == shift]
-        else:
-            trend_downtime = trend_downtime.iloc[0:0]
-    trend_orders = orders[orders["category"].isin(["Reactive", "PM"])]
-    trend_calls = calls
-    cover = _source_coverage(history, trend_start, report_day)
-    trend, averages = _four_week_table(
-        trend_metrics, trend_downtime, trend_orders, trend_calls, cover, report_day)
-    weekly = _weekly_view(trend)
-    current_values = trend[trend["date"] == report_day].iloc[0]
-    weekly["Usable days"] = [
-        " · ".join(f"{label}: {int(pd.to_numeric(rows[column], errors='coerce').notna().sum())}/7"
-                   for label, column in (
-                       ("Availability", "Availability (%)"),
-                       ("Downtime", "Unplanned downtime (h)"),
-                       ("Fiix", "Reactive work orders"),
-                       ("Ignition", "Maintenance calls"),
-                   ))
-        for start in trend.attrs["week_starts"]
-        for rows in [trend[(trend["date"] >= start) & (trend["date"] < start + timedelta(days=7))]]
-    ]
-    summary_rows = []
-    for metric, (average, days) in averages.items():
-        current_value = current_values[metric]
-        unit = "%" if metric == "Availability (%)" else "h" if "(h)" in metric else "min" if "(min)" in metric else "count"
-        summary_rows.append({
-            "Measure": metric,
-            "Selected day": current_value,
-            "28-day average / daily average": average,
-            "Usable days": days,
-            "Unit / aggregation": "Daily average" if unit != "%" and not metric.startswith("Average ") else
-                                 "Average duration" if metric.startswith("Average ") else "Percent",
+        asset_names = [name for name in asset_names if _norm(name) == _norm(parent)]
+    asset_table = _asset_trend_table(
+        asset_names, mappings, hist_metrics, hist_downtime, hist_orders, hist_calls, actions_all,
+        trend_start, report_day)
+    st.dataframe(asset_table, hide_index=True, use_container_width=True,
+                 column_config=_numeric_config(ASSET_TREND_COLUMNS[1:8]))
+
+    st.markdown(f"**Action impact: {IMPACT_WINDOW_DAYS} days before vs {IMPACT_WINDOW_DAYS} days from each action**")
+    st.caption("Downtime per day uses FLD days with data. Reactive work orders and calls per day use days with "
+               "imported Fiix or Ignition data in each window. The after window stops at the report date.")
+    impact_actions = actions_all[actions_all["parent_asset"].map(_norm).isin({_norm(name) for name in asset_names})] \
+        if not actions_all.empty else actions_all
+    if impact_actions.empty:
+        st.info("No actions are recorded for the selected parent assets. Add actions in the Daily action tracker "
+                "below to see their impact.")
+    else:
+        impact_rows = []
+        for _, action in impact_actions.iterrows():
+            action_date = action["report_date"].date()
+            impact_rows.append({
+                "Parent asset": action["parent_asset"],
+                "Action date": action_date,
+                "Action": action.get("action"),
+                "Status": action.get("status"),
+                **_action_impact_row(
+                    action["parent_asset"], action_date, report_day, mappings,
+                    hist_metrics, hist_downtime, hist_orders, hist_calls, coverage_all),
+            })
+        impact_frame = pd.DataFrame(impact_rows)
+        st.dataframe(impact_frame, hide_index=True, use_container_width=True, column_config={
+            **_numeric_config(impact_frame.columns[4:]),
+            "Action": st.column_config.TextColumn(width="large"),
         })
-    st.dataframe(pd.DataFrame(summary_rows), hide_index=True, use_container_width=True)
-    chart_columns = ["Availability (%)", "Unplanned downtime (h)", "Reactive work orders",
-                     "Completed PM work orders", "Maintenance calls"]
-    left, right = st.columns(2)
-    for column, measure in zip((left, right, left, right, left), chart_columns):
-        with column:
-            if weekly[measure].notna().any():
-                chart = st.line_chart if measure == "Availability (%)" else st.bar_chart
-                st.markdown(f"**{measure} by week**")
-                chart(weekly.set_index("Week")[[measure]])
-    with st.expander("Daily detail and coverage"):
-        st.dataframe(trend, hide_index=True, use_container_width=True)
-        st.caption(
-            f"Availability values use planned-hour weighting where present, otherwise a simple average of valid "
-            f"daily percentages. FLD FTT remains distinct from maintenance repair performance."
-        )
-        st.dataframe(weekly, hide_index=True, use_container_width=True)
+
+    if parent == "All parent assets":
+        st.info("Select a parent asset above to show its weekly trend charts and daily detail.")
+    else:
+        line_names, alias_names = _mapped_aliases(mappings, parent)
+        trend_metrics = _in_window(
+            hist_metrics[hist_metrics["line_name"].map(_norm).isin(line_names)], "report_date", trend_start, report_day)
+        trend_downtime = _in_window(
+            hist_downtime[hist_downtime["line_name"].map(_norm).isin(line_names)], "report_date", trend_start, report_day)
+        trend_orders = _in_window(
+            hist_orders[hist_orders["parent_asset"].map(_norm) == _norm(parent)], "report_date", trend_start, report_day)
+        trend_orders = trend_orders[trend_orders["category"].isin(["Reactive", "PM"])]
+        trend_calls = _in_window(
+            hist_calls[hist_calls["line_name"].map(_norm).isin(alias_names)], "report_date", trend_start, report_day)
+        cover = _source_coverage(history, trend_start, report_day)
+        trend, averages = _four_week_table(
+            trend_metrics, trend_downtime, trend_orders, trend_calls, cover, report_day)
+        weekly = _weekly_view(trend)
+        current_values = trend[trend["date"] == report_day].iloc[0]
+        weekly["Usable days"] = [
+            " · ".join(f"{label}: {int(pd.to_numeric(rows[column], errors='coerce').notna().sum())}/7"
+                       for label, column in (
+                           ("Availability", "Availability (%)"),
+                           ("Downtime", "Unplanned downtime (h)"),
+                           ("Fiix", "Reactive work orders"),
+                           ("Ignition", "Maintenance calls"),
+                       ))
+            for start in trend.attrs["week_starts"]
+            for rows in [trend[(trend["date"] >= start) & (trend["date"] < start + timedelta(days=7))]]
+        ]
+        summary_rows = []
+        for metric, (average, days) in averages.items():
+            current_value = current_values[metric]
+            unit = "%" if metric == "Availability (%)" else "h" if "(h)" in metric else "min" if "(min)" in metric else "count"
+            summary_rows.append({
+                "Measure": metric,
+                "Selected day": current_value,
+                "28-day average / daily average": average,
+                "Usable days": days,
+                "Unit / aggregation": "Daily average" if unit != "%" and not metric.startswith("Average ") else
+                                     "Average duration" if metric.startswith("Average ") else "Percent",
+            })
+        st.markdown(f"**{parent}: 28-day summary**")
+        st.dataframe(pd.DataFrame(summary_rows), hide_index=True, use_container_width=True)
+        chart_columns = ["Availability (%)", "Unplanned downtime (h)", "Reactive work orders",
+                         "Completed PM work orders", "Maintenance calls"]
+        left, right = st.columns(2)
+        for column, measure in zip((left, right, left, right, left), chart_columns):
+            with column:
+                if weekly[measure].notna().any():
+                    chart = st.line_chart if measure == "Availability (%)" else st.bar_chart
+                    st.markdown(f"**{measure} by week**")
+                    chart(weekly.set_index("Week")[[measure]])
+        with st.expander("Daily detail and coverage"):
+            st.dataframe(trend, hide_index=True, use_container_width=True)
+            st.dataframe(weekly, hide_index=True, use_container_width=True)
 
     _render_action_tracker(
         ctx, department, report_day, lines, mappings, day_orders, day_calls,

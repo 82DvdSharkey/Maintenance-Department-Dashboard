@@ -22,7 +22,15 @@ from ingestion.daily_reports import (
     _fiix_payload,
     _fld_payload,
 )
-from pages.daily_dashboard import NO_MATCH, _asset_activity, _four_week_table, _shift_category_chart
+from pages.daily_dashboard import (
+    NO_MATCH,
+    _action_impact_row,
+    _asset_activity,
+    _asset_trend_table,
+    _filter_shift,
+    _four_week_table,
+    _shift_category_chart,
+)
 
 SHIFT_WINDOWS = {
     "1st": ["07:00", "15:00"],
@@ -273,6 +281,74 @@ def test_four_week_averages_use_valid_days_and_report_coverage():
     assert averages["Reactive work orders"] == pytest.approx((0.5, 2))
     assert table.loc[0, "Reactive work orders"] == 1
     assert pd.isna(table.loc[2, "Reactive work orders"])
+
+
+def test_asset_trend_applies_window_and_shift_to_parent_asset_records():
+    mappings = pd.DataFrame([{"parent_asset": "Oven 1", "fld_line_name": "FA L1", "aliases": "", "included": True}])
+    metrics = pd.DataFrame({
+        "line_name": ["FA L1", "FA L1", "FA L1", "FA L2"],
+        "report_date": pd.to_datetime(["2026-11-01", "2026-11-02", "2026-11-10", "2026-11-02"]),
+        "availability_pct": [90.0, 80.0, 70.0, 10.0],
+        "unplanned_downtime_hours": [1.0, 2.0, 3.0, 50.0],
+    })
+    downtime = pd.DataFrame(columns=["line_name", "report_date", "duration_hours", "shift"])
+    orders = pd.DataFrame({
+        "wo": ["1", "2", "3", "4", "5"],
+        "parent_asset": ["Oven 1", "Oven 1", "Oven 1", "Oven 1", "Other asset"],
+        "category": ["Reactive", "Reactive", "PM", "Reactive", "Reactive"],
+        "report_date": [date(2026, 11, 2), date(2026, 11, 2), date(2026, 11, 2), date(2026, 11, 20),
+                        date(2026, 11, 2)],
+        "time_spent_hours": [2.0, 1.0, 0.5, 4.0, 4.0],
+        "shift": ["2nd", "3rd", "2nd", "2nd", "2nd"],
+    })
+    calls = pd.DataFrame({
+        "line_name": ["FA L1", "FA L1"], "record_id": ["10", "11"],
+        "report_date": [date(2026, 11, 2), date(2026, 11, 2)], "shift": ["2nd", "3rd"],
+    })
+
+    table = _asset_trend_table(
+        ["Oven 1"], mappings, metrics, downtime, _filter_shift(orders, "2nd"), _filter_shift(calls, "2nd"),
+        pd.DataFrame(), date(2026, 11, 1), date(2026, 11, 10)).iloc[0]
+
+    assert table["Reactive work orders"] == 1
+    assert table["Completed PM work orders"] == 1
+    assert table["Maintenance calls"] == 1
+    assert table["Unplanned downtime (h)"] == pytest.approx(6.0)
+    assert table["Availability (%)"] == pytest.approx(80.0)
+    assert table["FLD days"] == 3
+
+
+def test_action_impact_uses_covered_days_and_stops_at_report_date():
+    mappings = pd.DataFrame([{"parent_asset": "Oven 1", "fld_line_name": "FA L1", "aliases": "", "included": True}])
+    metrics = pd.DataFrame({
+        "line_name": ["FA L1", "FA L1", "FA L1", "FA L1"],
+        "report_date": pd.to_datetime(["2026-11-01", "2026-11-02", "2026-11-10", "2026-11-20"]),
+        "availability_pct": [90.0, 80.0, 70.0, 5.0],
+        "unplanned_downtime_hours": [1.0, 2.0, 3.0, 100.0],
+    })
+    downtime = pd.DataFrame(columns=["line_name", "report_date", "duration_hours", "shift"])
+    orders = pd.DataFrame({
+        "wo": ["1", "2", "3"],
+        "parent_asset": ["Oven 1", "Oven 1", "Oven 1"],
+        "category": ["Reactive", "Reactive", "Reactive"],
+        "report_date": [date(2026, 11, 2), date(2026, 11, 2), date(2026, 11, 6)],
+        "time_spent_hours": [1.0, 1.0, 1.0],
+        "shift": ["2nd", "2nd", "2nd"],
+    })
+    calls = pd.DataFrame(columns=["line_name", "record_id", "report_date", "shift"])
+    coverage = {"fiix": {date(2026, 11, 1), date(2026, 11, 2), date(2026, 11, 6), date(2026, 11, 7)},
+                "ignition": set()}
+
+    row = _action_impact_row(
+        "Oven 1", date(2026, 11, 5), date(2026, 11, 12), mappings, metrics, downtime, orders, calls, coverage)
+
+    assert row["Availability before (%)"] == pytest.approx(85.0)
+    assert row["Availability after (%)"] == pytest.approx(70.0)
+    assert row["Downtime/day before (h)"] == pytest.approx(1.5)
+    assert row["Downtime/day after (h)"] == pytest.approx(3.0)
+    assert row["Reactive WO/day before"] == pytest.approx(1.0)
+    assert row["Reactive WO/day after"] == pytest.approx(0.5)
+    assert row["FLD days after"] == 1
 
 
 def test_action_summary_matches_only_configured_parent_and_alias_records():
