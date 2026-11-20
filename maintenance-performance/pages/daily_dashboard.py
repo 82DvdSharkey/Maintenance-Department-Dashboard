@@ -199,6 +199,11 @@ def _work_order_category(value: str, reactive_prefixes: list[str], pm_terms: lis
     return "Other"
 
 
+def _is_designated(value: str, reactive_prefixes: list[str], pm_terms: list[str]) -> bool:
+    return (_work_order_category(value, reactive_prefixes, pm_terms) != "Other"
+            or _chart_category(value) != "Other")
+
+
 def _four_week_table(
     metrics: pd.DataFrame,
     downtime: pd.DataFrame,
@@ -977,7 +982,7 @@ def render(ctx) -> None:
     calls = calls[calls["report_date"].map(lambda value: value is not None and trend_start <= value <= report_day)]
     orders["category"] = orders["wo_type"].map(lambda value: _work_order_category(
         value, reactive_prefixes, pm_terms))
-    orders = orders[orders["category"] != "Other"]
+    orders = orders[orders["wo_type"].map(lambda value: _is_designated(value, reactive_prefixes, pm_terms))]
     if parent != "All parent assets":
         orders = orders[orders["parent_asset"].map(_norm) == _norm(parent)]
         _, aliases = _mapped_aliases(mappings, parent)
@@ -1186,7 +1191,8 @@ def render(ctx) -> None:
     hist_orders = _filter_shift(_in_window(hist_orders, "report_date", history_start, report_day), shift)
     hist_orders = hist_orders.assign(category=hist_orders["wo_type"].map(
         lambda value: _work_order_category(value, reactive_prefixes, pm_terms)))
-    hist_orders = hist_orders[hist_orders["category"] != "Other"]
+    hist_orders = hist_orders[hist_orders["wo_type"].map(
+        lambda value: _is_designated(value, reactive_prefixes, pm_terms))]
     hist_calls = _add_reporting_fields(
         daily_repository.load_daily_calls(ctx.engine, department, history_start - timedelta(days=1), report_day),
         "call_time", day_start, shift_windows)

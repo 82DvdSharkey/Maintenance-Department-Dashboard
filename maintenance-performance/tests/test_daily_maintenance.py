@@ -35,6 +35,7 @@ from pages.daily_dashboard import (
     _asset_trend_table,
     _filter_shift,
     _four_week_table,
+    _is_designated,
     _shift_category_chart,
     _trend_status,
 )
@@ -104,6 +105,14 @@ def test_shift_chart_excludes_other_work_order_types():
     figure = _shift_category_chart(orders)
     assert [trace.name for trace in figure.data] == ["Reactive-ENG"]
     assert _shift_category_chart(orders[orders["wo_type"] == "Other"]) is None
+
+
+def test_designated_filter_keeps_chart_categories_such_as_consumables():
+    reactive_prefixes, pm_terms = ["Reactive"], ["PM"]
+    assert _is_designated("Consumables", reactive_prefixes, pm_terms)
+    assert _is_designated("Changeover", reactive_prefixes, pm_terms)
+    assert _is_designated("Reactive-ENG", reactive_prefixes, pm_terms)
+    assert not _is_designated("Unrecognized type", reactive_prefixes, pm_terms)
 
 
 @pytest.mark.parametrize(("raw", "expected"), [
