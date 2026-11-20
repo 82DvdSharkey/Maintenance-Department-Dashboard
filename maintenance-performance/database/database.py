@@ -171,7 +171,7 @@ DEFAULT_APP_SETTINGS: dict[str, Any] = {
         "FA": {"1st": ["07:00", "15:00"], "2nd": ["15:00", "23:00"], "3rd": ["23:00", "07:00"]},
         "SMT": {"1st": ["07:00", "15:00"], "2nd": ["15:00", "23:00"], "3rd": ["23:00", "07:00"]},
     },
-    "daily_reporting_day_start": {"FA": "07:00", "SMT": "07:00"},
+    "daily_reporting_day_start": {"FA": "23:00", "SMT": "23:00"},
     "daily_availability_target": {"FA": 80.0, "SMT": 80.0},
     "daily_availability_green": {"FA": 88.5, "SMT": 88.5},
     "daily_availability_colors": {

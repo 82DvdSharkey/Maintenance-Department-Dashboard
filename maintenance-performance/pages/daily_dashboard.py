@@ -480,6 +480,9 @@ def _shift_category_chart(day_orders: pd.DataFrame) -> go.Figure | None:
     if frame.empty:
         return None
     frame = frame.assign(chart_category=frame["wo_type"].map(_chart_category))
+    frame = frame[frame["chart_category"] != "Other"]
+    if frame.empty:
+        return None
     counts = frame.groupby(["shift", "chart_category"])["wo"].nunique().unstack(fill_value=0).reindex(
         SHIFT_NAMES, fill_value=0)
     fig = go.Figure()
@@ -711,10 +714,10 @@ def render(ctx) -> None:
                 column.warning(str(last.get("warnings") or "Import failed; last successful data is retained."))
 
     with st.expander("Reporting window and source coverage"):
+        window_start = report_day - timedelta(days=1)
         st.caption(
-            f"Production day starts at {day_start}; reporting window for {report_day:%Y-%m-%d} is "
-            f"{report_day:%Y-%m-%d} {day_start} through the next day at {day_start} (end exclusive). "
-            "Times before the production-day start are assigned to the prior report date."
+            f"Reporting window for {report_day:%Y-%m-%d} is {window_start:%Y-%m-%d} {day_start} through "
+            f"{report_day:%Y-%m-%d} {day_start} (end exclusive), so the 3rd shift belongs to the day it ends on."
         )
         coverage = _source_coverage(history, trend_start, report_day)
         st.write({name.upper(): f"{len(days)} dated successful report(s) in the 28-day period"
@@ -875,8 +878,8 @@ def render(ctx) -> None:
             st.info("Completed-work-order shift assignment is unavailable because usable completion times are missing.")
         else:
             st.plotly_chart(figure, use_container_width=True)
-        st.caption("Work orders are counted uniquely using completion time. Types outside the slide categories "
-                   "are shown as Other.")
+        st.caption("Work orders are counted uniquely using completion time. Work orders with an Other "
+                   "designation are excluded.")
     with chart_right:
         st.markdown("**Parent asset performance: availability vs unplanned downtime**")
         figure = _concern_scatter(lines, target, green_target, availability_colors)

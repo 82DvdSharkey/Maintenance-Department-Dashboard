@@ -22,7 +22,7 @@ from ingestion.daily_reports import (
     _fiix_payload,
     _fld_payload,
 )
-from pages.daily_dashboard import NO_MATCH, _asset_activity, _four_week_table
+from pages.daily_dashboard import NO_MATCH, _asset_activity, _four_week_table, _shift_category_chart
 
 SHIFT_WINDOWS = {
     "1st": ["07:00", "15:00"],
@@ -43,9 +43,22 @@ def test_shift_boundaries_include_start_and_exclude_end(stamp, expected):
     assert assign_shift(stamp, SHIFT_WINDOWS) == expected
 
 
-def test_reporting_date_assigns_pre_shift_morning_to_prior_day():
-    assert reporting_date(datetime(2026, 11, 20, 6, 59), "07:00") == date(2026, 11, 19)
-    assert reporting_date(datetime(2026, 11, 20, 7, 0), "07:00") == date(2026, 11, 20)
+def test_reporting_date_assigns_third_shift_to_the_day_it_ends_on():
+    assert reporting_date(datetime(2026, 11, 18, 23, 0), "23:00") == date(2026, 11, 19)
+    assert reporting_date(datetime(2026, 11, 19, 6, 59), "23:00") == date(2026, 11, 19)
+    assert reporting_date(datetime(2026, 11, 19, 13, 0), "23:00") == date(2026, 11, 19)
+    assert reporting_date(datetime(2026, 11, 19, 22, 59), "23:00") == date(2026, 11, 19)
+
+
+def test_shift_chart_excludes_other_work_order_types():
+    orders = pd.DataFrame([
+        {"wo": "1", "wo_type": "Reactive-ENG", "shift": "1st"},
+        {"wo": "2", "wo_type": "Unrecognized type", "shift": "1st"},
+        {"wo": "3", "wo_type": "Other", "shift": "2nd"},
+    ])
+    figure = _shift_category_chart(orders)
+    assert [trace.name for trace in figure.data] == ["Reactive-ENG"]
+    assert _shift_category_chart(orders[orders["wo_type"] == "Other"]) is None
 
 
 @pytest.mark.parametrize(("raw", "expected"), [
@@ -200,7 +213,7 @@ def test_ignition_counts_only_maintenance_calls(tmp_path):
         "call_duration_seconds": "RawCallDuration",
     }}
 
-    calls, report_day = _ignition_payload(source, config, "07:00")
+    calls, report_day = _ignition_payload(source, config, "23:00")
 
     assert report_day == date(2026, 11, 20)
     assert [call["call_id"] for call in calls] == ["1", "3"]

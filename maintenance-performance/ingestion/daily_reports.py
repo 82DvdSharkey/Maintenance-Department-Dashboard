@@ -94,8 +94,9 @@ def report_date_from_filename(filename: str) -> date | None:
 
 
 def reporting_date(timestamp: datetime, day_start: str) -> date:
+    # day_start is the cut-off on the prior calendar day (23:00 starts the 3rd shift of the next report date).
     start = datetime.strptime(day_start, "%H:%M").time()
-    return timestamp.date() - timedelta(days=1) if timestamp.time() < start else timestamp.date()
+    return timestamp.date() + timedelta(days=1) if timestamp.time() >= start else timestamp.date()
 
 
 def assign_shift(timestamp: datetime, windows: dict[str, list[str]]) -> str | None:
