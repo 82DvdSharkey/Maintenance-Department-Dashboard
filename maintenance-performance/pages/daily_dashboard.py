@@ -390,10 +390,25 @@ def _latest_source_rows(history: pd.DataFrame) -> pd.DataFrame:
 
 
 IMPACT_WINDOW_DAYS = 14
+TREND_WINDOW_DAYS = 28
 ASSET_TREND_COLUMNS = [
     "Parent asset", "Availability (%)", "Unplanned downtime (h)", "Reactive work orders",
     "Completed PM work orders", "Reactive labor (h)", "Maintenance calls", "FLD days", "Actions in period",
 ]
+# Trend rule per metric: +1 if higher is better, -1 if lower is better; changes within the tolerance are "no change".
+ASSET_TREND_RULES = {
+    "Availability (%)": (1, 0.5),
+    "Unplanned downtime (h)": (-1, 0.5),
+    "Reactive work orders": (-1, 0),
+    "Completed PM work orders": (1, 0),
+    "Reactive labor (h)": (-1, 0.5),
+    "Maintenance calls": (-1, 0),
+}
+TREND_CELL_STYLES = {
+    "green": "background-color: #bbf7d0",
+    "yellow": "background-color: #fef08a",
+    "red": "background-color: #fecaca",
+}
 
 
 def _filter_shift(frame: pd.DataFrame, shift: str, column: str = "shift") -> pd.DataFrame:
@@ -498,6 +513,56 @@ def _asset_trend_table(
             "Actions in period": action_count,
         })
     return pd.DataFrame(rows, columns=ASSET_TREND_COLUMNS)
+
+
+def _trend_status(current: float | None, previous: float | None, direction: int, tolerance: float) -> str | None:
+    if current is None or previous is None:
+        return None
+    if abs(current - previous) <= tolerance:
+        return "yellow"
+    return "green" if (current - previous) * direction > 0 else "red"
+
+
+def _asset_trend_colors(
+    asset_names: list[str],
+    mappings: pd.DataFrame,
+    metrics: pd.DataFrame,
+    downtime: pd.DataFrame,
+    orders: pd.DataFrame,
+    calls: pd.DataFrame,
+    start: date,
+    end: date,
+) -> pd.DataFrame:
+    """Compares each parent asset's window with the same-length window before it. Rows match asset_names order."""
+    span = (end - start).days + 1
+    previous_start, previous_end = start - timedelta(days=span), start - timedelta(days=1)
+    rows = []
+    for asset in asset_names:
+        current = _asset_window_measures(asset, mappings, metrics, downtime, orders, calls, start, end)
+        previous = _asset_window_measures(asset, mappings, metrics, downtime, orders, calls,
+                                          previous_start, previous_end)
+        has_data = current["usable_days"] > 0 and previous["usable_days"] > 0
+        keys = {
+            "Availability (%)": "availability",
+            "Unplanned downtime (h)": "downtime",
+            "Reactive work orders": "reactive",
+            "Completed PM work orders": "pm",
+            "Reactive labor (h)": "labor",
+            "Maintenance calls": "calls",
+        }
+        row = {}
+        for column, key in keys.items():
+            direction, tolerance = ASSET_TREND_RULES[column]
+            row[column] = _trend_status(current[key], previous[key], direction, tolerance) if has_data else None
+        rows.append(row)
+    return pd.DataFrame(rows, columns=list(ASSET_TREND_RULES))
+
+
+def _trend_style_frame(table: pd.DataFrame, colors: pd.DataFrame) -> pd.DataFrame:
+    styles = pd.DataFrame("", index=table.index, columns=table.columns)
+    for column in colors.columns:
+        styles[column] = colors[column].map(lambda status: TREND_CELL_STYLES.get(status, ""))
+    return styles
 
 
 def _action_impact_row(
@@ -1096,7 +1161,8 @@ def render(ctx) -> None:
                "Missing or undated reports are excluded, not counted as zero.")
     actions_all = daily_repository.load_daily_actions(ctx.engine, department, date(2000, 1, 1), report_day)
     action_dates = [value.date() for value in actions_all["report_date"].dropna()] if not actions_all.empty else []
-    history_start = min([trend_start, *(value - timedelta(days=IMPACT_WINDOW_DAYS) for value in action_dates)])
+    history_start = min([trend_start - timedelta(days=TREND_WINDOW_DAYS),
+                         *(value - timedelta(days=IMPACT_WINDOW_DAYS) for value in action_dates)])
     hist_metrics, hist_downtime = daily_repository.load_daily_fld(ctx.engine, department, history_start, report_day)
     hist_metrics = _filter_shift(hist_metrics, shift)
     hist_downtime = _filter_shift(hist_downtime, shift)
@@ -1119,7 +1185,13 @@ def render(ctx) -> None:
     asset_table = _asset_trend_table(
         asset_names, mappings, hist_metrics, hist_downtime, hist_orders, hist_calls, actions_all,
         trend_start, report_day)
-    st.dataframe(asset_table, hide_index=True, use_container_width=True,
+    trend_colors = _asset_trend_colors(
+        asset_names, mappings, hist_metrics, hist_downtime, hist_orders, hist_calls, trend_start, report_day)
+    st.caption("Trend colours compare this 28-day window with the 28 days before it. Green = positive trend, "
+               "red = negative trend, yellow = no change (within 0.5 points or hours for availability, downtime "
+               "and labor). Uncoloured = no FLD data in one of the windows.")
+    st.dataframe(asset_table.style.apply(lambda _: _trend_style_frame(asset_table, trend_colors), axis=None),
+                 hide_index=True, use_container_width=True,
                  column_config=_numeric_config(ASSET_TREND_COLUMNS[1:8]))
 
     st.markdown(f"**Action impact: {IMPACT_WINDOW_DAYS} days before vs {IMPACT_WINDOW_DAYS} days from each action**")

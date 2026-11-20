@@ -30,6 +30,7 @@ from pages.daily_dashboard import (
     _filter_shift,
     _four_week_table,
     _shift_category_chart,
+    _trend_status,
 )
 
 SHIFT_WINDOWS = {
@@ -316,6 +317,15 @@ def test_asset_trend_applies_window_and_shift_to_parent_asset_records():
     assert table["Unplanned downtime (h)"] == pytest.approx(6.0)
     assert table["Availability (%)"] == pytest.approx(80.0)
     assert table["FLD days"] == 3
+
+
+def test_trend_status_respects_direction_and_tolerance():
+    assert _trend_status(90.0, 85.0, 1, 0.5) == "green"
+    assert _trend_status(80.0, 85.0, 1, 0.5) == "red"
+    assert _trend_status(85.3, 85.0, 1, 0.5) == "yellow"
+    assert _trend_status(3, 5, -1, 0) == "green"
+    assert _trend_status(5, 3, -1, 0) == "red"
+    assert _trend_status(None, 5, -1, 0) is None
 
 
 def test_action_impact_uses_covered_days_and_stops_at_report_date():
