@@ -285,9 +285,17 @@ def _pm_entry(ctx) -> None:
 def _shift_availability_entry(ctx) -> None:
     st.caption("Manual availability (%) per shift for the Daily Maintenance Dashboard. The dashboard uses these values "
                "only where FLD has no shift-level availability for that day. Clear a value and save to remove it.")
+    context = st.session_state.get("daily_context") or {}
+    if context and st.session_state.get("shift_avail_synced") != context:
+        st.session_state["shift_avail_date"] = context["report_date"]
+        st.session_state["shift_avail_department"] = context["department"]
+        st.session_state["shift_avail_synced"] = context
     c1, c2, _ = st.columns([1, 1, 2])
-    report_day = c1.date_input("Report date", value=date.today(), key="shift_avail_date")
-    department = c2.segmented_control("Department", list(DEPARTMENTS), default="FA", key="shift_avail_department") or "FA"
+    report_day = c1.date_input("Report date", value=context.get("report_date") or date.today(),
+                               key="shift_avail_date")
+    department = c2.segmented_control("Department", list(DEPARTMENTS),
+                                      default=context.get("department") or "FA",
+                                      key="shift_avail_department") or "FA"
 
     existing = load_manual_shift_availability(ctx.engine, department, report_day, report_day)
     grid = pd.DataFrame({"shift": list(DAILY_SHIFTS)}).merge(

@@ -80,6 +80,9 @@ def _line_metrics(
             downtime_value = downtime_by_line[line]
         elif group["unplanned_downtime_hours"].notna().any():
             downtime_value = pd.to_numeric(group["unplanned_downtime_hours"], errors="coerce").sum(min_count=1)
+        elif not selected_downtime.empty:
+            # The downtime table lists only lines with events, so a line absent from it had none.
+            downtime_value = 0.0
         else:
             downtime_value = None
         assets = map_rows.get(line) or [""]
@@ -904,6 +907,7 @@ def render(ctx) -> None:
     latest_dates = metrics_all["report_date"].dropna() if not metrics_all.empty else pd.Series(dtype="datetime64[ns]")
     default_day = latest_dates.max().date() if not latest_dates.empty else date.today()
     report_day = st.date_input("Report date", value=default_day, key="daily_report_date")
+    st.session_state["daily_context"] = {"department": department, "report_date": report_day}
     trend_start = report_day - timedelta(days=27)
     day_start = settings.get("daily_reporting_day_start", {}).get(department, "07:00")
     shift_windows = settings.get("daily_shift_windows", {}).get(department, {})

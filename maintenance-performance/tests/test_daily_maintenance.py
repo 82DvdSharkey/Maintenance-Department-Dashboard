@@ -36,6 +36,7 @@ from pages.daily_dashboard import (
     _filter_shift,
     _four_week_table,
     _is_designated,
+    _line_metrics,
     _shift_category_chart,
     _trend_status,
 )
@@ -113,6 +114,23 @@ def test_designated_filter_keeps_chart_categories_such_as_consumables():
     assert _is_designated("Changeover", reactive_prefixes, pm_terms)
     assert _is_designated("Reactive-ENG", reactive_prefixes, pm_terms)
     assert not _is_designated("Unrecognized type", reactive_prefixes, pm_terms)
+
+
+def test_line_without_downtime_events_is_zero_when_downtime_table_has_data():
+    metrics = pd.DataFrame([
+        {"line_name": "smt_3", "shift": None, "availability_pct": 24.0, "planned_hours": None,
+         "unplanned_downtime_hours": None, "oee_pct": 30.0, "performance_pct": None, "fld_ftt_pct": 100.0},
+        {"line_name": "smt_7", "shift": None, "availability_pct": 14.0, "planned_hours": None,
+         "unplanned_downtime_hours": None, "oee_pct": 13.0, "performance_pct": None, "fld_ftt_pct": 97.0},
+    ])
+    downtime = pd.DataFrame([{"line_name": "smt_3", "shift": None, "duration_hours": 6.5}])
+    mappings = pd.DataFrame([
+        {"fld_line_name": "smt_3", "parent_asset": "SMT3", "included": 1},
+        {"fld_line_name": "smt_7", "parent_asset": "SMT7", "included": 1},
+    ])
+    lines = _line_metrics(metrics, downtime, mappings).set_index("parent_asset")
+    assert lines.loc["SMT3", "unplanned_downtime_hours"] == pytest.approx(6.5)
+    assert lines.loc["SMT7", "unplanned_downtime_hours"] == pytest.approx(0.0)
 
 
 @pytest.mark.parametrize(("raw", "expected"), [
