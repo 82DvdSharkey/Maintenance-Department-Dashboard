@@ -48,10 +48,12 @@ Keep `secrets.toml` private; it is excluded by `.gitignore`. Once enabled, if au
 stops at a setup message and does not grant unauthenticated access. Entra sign-in is tenant-scoped by the configured
 metadata URL.
 
-On the first database initialization, the app seeds `David.Sharkey@Magna.Com` as the bootstrap administrator if the
-separate administrative-user list is empty. Administrators can maintain that list under **Administration →
-Administrative Users**. Admins have full access. Other signed-in users can view only Executive, Shift, Ignition and
-Fiix Performance; technician-level comparisons, identifiable work-order/call detail, data entry, configuration,
+On the first database initialization, the app seeds the optional email in `bootstrap_admin_email` as the bootstrap
+administrator if the separate administrative-user list is empty. This setting defaults to blank; configure it in
+the local settings file before enabling Microsoft sign-in. No username or password is embedded in the application.
+Administrators can maintain the list under **Administration → Administrative Users**. Admins have full access.
+Other signed-in users can view only Executive, Shift, Ignition and Fiix Performance; technician-level comparisons,
+identifiable work-order/call detail, data entry, configuration,
 quality, incident review and broad Excel exports remain admin-only. General users cannot filter the dashboards by
 technician, and their dashboard PDFs omit person-level sections.
 
@@ -201,6 +203,7 @@ Reporting integration points:
 | `reporting/weekly_technician.py` | UI-independent individual report data with stable technician ID |
 | `reporting/technician_pdf.py` | In-memory PDF renderer; no KPI formulas or email-provider coupling |
 | `ui/technician_reports.py`, `pages/administration.py` | Report selection, PDF preview/download and stale-selection invalidation |
+| `reporting/daily_dashboard_pdf.py` | Landscape daily FA/SMT call dashboard PDF, two pages (matplotlib); pure builder, no Streamlit |
 | `ui/pdf_reporting.py`, `ui/export_view.py` | Existing dashboard PDF and Excel exports; unchanged |
 | `tests/test_weekly_technician_reports.py` | KPI consistency, PDF contents/page range, isolation, calendar and UI tests |
 
@@ -213,7 +216,9 @@ Run the reporting tests with `.venv\Scripts\python.exe -m pytest tests\test_week
 | `app.py` | Entry point: sidebar (refresh, global filters, export) and navigation |
 | `config/settings.json` | Source folders, file patterns, worksheet name, DB path, week convention |
 | `database/` | SQLAlchemy models, engine/settings helpers, query and save functions |
-| `ingestion/` | Fiix CSV loader, Ignition workbook loader, folder scanning and import tracking |
+| `ingestion/` | Weekly and daily Fiix/Ignition/FLD loaders, folder scanning and import tracking |
+| `pages/daily_dashboard.py` | Daily FA/SMT KPI views, four-week trends, source summaries and action tracker |
+| `sample-data/` | Synthetic CSV examples for testing the daily dashboard |
 | `kpi/` | KPI formulas: labor efficiency, first-time fix, PM completion, Ignition metrics, scorecards, data quality |
 | `pages/` | Streamlit pages (UI only; no KPI formulas) |
 | `ui/` | Shared UI components, cached data context, Excel export assembly |
@@ -223,21 +228,19 @@ Run the reporting tests with `.venv\Scripts\python.exe -m pytest tests\test_week
 
 ## Source directory configuration
 
-The default folders are set in `config/settings.json`:
+Company-specific folders are not checked into the repository. The source-folder fields in
+`config/settings.json` default to blank and can be configured under **Administration → Data Sources**.
+The Streamlit process must run under a Windows account that has read access to the selected local or UNC paths,
+for example `\\server\shared-folder\reports`. Do not put credentials in the path or settings file.
 
-```json
-"fiix_source_dir": "G:\\Maintenance\\$_Metrics\\Fiix\\Weekly Reports",
-"ignition_source_dir": "G:\\Maintenance\\$_Metrics\\IGN Call Data",
-"fiix_file_patterns": ["*/*.csv"],
-"ignition_file_patterns": ["*/*.xlsx", "*/*.xls"]
-```
-
-The patterns read the year subfolders (`2024`, `2025`, `2026`, …). A new year folder is picked up automatically and no code changes are needed. You can change the folders, patterns, worksheet name (`Dataset 1`) and department name under **Administration → Data Sources**.
+Patterns are relative to the configured folder and may include subfolders (for example `**/*.xlsx`). The existing
+weekly sources and the new daily sources have separate settings. A new year or reporting folder is picked up by
+the configured pattern without a code change.
 
 ## How weekly file ingestion works
 
-1. Click **Refresh Weekly Data** in the sidebar (also available under Administration).
-2. Both source folders are scanned. A file is skipped if a file with the same name, size and modified time was already imported successfully.
+1. Click **Refresh Now** in the sidebar (also available under Administration).
+2. Both source folders are scanned. An unchanged file at the same path is skipped using its content hash.
 3. Each new file is validated. Missing required columns cause the import to fail, and the failure is recorded.
 4. Records are cleaned and new records are inserted:
    - **Fiix:**
@@ -255,6 +258,91 @@ The patterns read the year subfolders (`2024`, `2025`, `2026`, …). A new year 
 6. New Fiix WO Types are added to the WO Type configuration with classification **Other** and flagged for review.
 7. Each file gets an import-history row: file name, path, modified date, size, content hash, import time, row count, inserted and duplicate counts, data year/week and status. Warnings are stored with it; the path and content hash identify an unchanged file.
 8. The KPI caches are invalidated, so the dashboard updates straight away.
+
+## Daily FA and SMT Maintenance Dashboard
+
+The **Daily Maintenance Dashboard** is part of the existing Streamlit application. It runs on a Windows computer or
+internal server and reads the configured folders locally; it does not use GitHub-hosted automation or send source
+notes to a public AI service.
+
+### Configure and run
+
+1. Start the server from `maintenance-performance`:
+
+   ```powershell
+   .venv\Scripts\activate
+   streamlit run app.py
+   ```
+
+2. Open **Administration → Daily Sources & Mapping**. For each of FA and SMT, configure separate FLD, Fiix and
+   Ignition folders and file patterns. FLD line-name filters are applied to both metrics and downtime rows. Recursive
+   patterns can cover year/month subfolders. UNC paths work when the Windows account running Streamlit has access.
+3. Keep the 15-minute default scan interval or change it in **Administration → Data Sources**. The import thread
+   runs in the Streamlit server process and keeps scanning after the browser is closed, as long as that process
+   remains running. Set the interval to `0` to disable scheduled imports. **Refresh Now** runs an immediate scan.
+4. Configure worksheets and field-name mappings in JSON under each source. Defaults are examples only; confirm them
+   against the actual exports. Import failures and inaccessible source folders appear in **Import status**.
+5. Add explicit line-to-parent-asset mappings under **Asset mapping**. An FLD line can map to multiple parent assets;
+   aliases support exact Ignition machine-name matching. Excluded mappings are not used. Unmapped lines and aliases
+   mapped to multiple assets are flagged for review rather than silently matched.
+6. Configure each department's 1st/2nd/3rd shift boundaries, production-day start, availability targets/colors and
+   top-downtime ranking. Boundaries are start-inclusive/end-exclusive and the 3rd shift supports crossing midnight.
+
+To try the dashboard before connecting company reports, select **Replace the configured daily source folders with
+built-in sample folders** and choose **Load built-in sample data**. This explicitly replaces the six daily source
+folder settings and imports records named `SAMPLE_ONLY_*`; all names, notes, identifiers and values are synthetic.
+Do not use these records for production metrics. The real source folders and sample folders are never mixed
+implicitly.
+
+### Daily report fields and import behavior
+
+- **FLD** reads the performance and downtime tables independently, including tables side-by-side or on different
+  worksheets. The initial mapping expects line, availability, planned operating hours, unplanned downtime, OEE,
+  performance and FTT; the separate downtime table expects line, station, category and duration in hours. Configure
+  the report-date column or use a date in the filename. A configured department line-name list filters both tables;
+  leaving it blank imports all lines. A daily availability value is never presented as shift-level.
+- **Fiix** maps WO, WO Type, FF Group, TL, parent/sub-asset, task and completion notes, technician, time spent,
+  created/completed dates and status. WO and TL identifiers are kept as text, including leading zeroes when the
+  workbook stores them as text or uses a zero-padded number format. Work orders are counted uniquely; distinct
+  labor-detail rows are retained and exact duplicate export rows are skipped. Types beginning with `Reactive` are
+  reactive by default.
+- **Ignition** column names are configurable. The default mapping uses a call ID, machine/line, event description,
+  technician, `CallType`, call time and raw call/acknowledgment/response/repair durations in seconds. Only rows with
+  `CallType = Maintenance` are counted; durations are converted to minutes. A call is not linked to a Fiix WO;
+  line-level association uses only explicit configured asset names and aliases.
+- File contents are hashed and checked for stability before import. A corrected file is parsed and validated before
+  replacing records from that same path. A failed or inaccessible read does not remove the last successful data.
+  Manual action records and their edit history are stored separately and survive report corrections.
+- Missing, undated or failed data is not displayed as zero activity. The dashboard shows the latest successful
+  source file and reporting period separately from the latest import attempt. The four-week view is a rolling 28
+  days ending on the chosen report date, split into four seven-day groups. It shows usable-day counts; incomplete
+  periods are not backfilled. Availability uses planned-hour weighting when complete weights exist, otherwise a
+  simple average of valid daily percentages. Count and downtime daily averages use only dated successful source
+  coverage. Weekly totals may be partial and show their coverage.
+- FLD downtime, Fiix technician labor and Ignition call duration remain distinct. FLD FTT is not maintenance FTF.
+  The action tracker reports source notes and matching record counts without asserting that a maintenance event
+  caused an FLD downtime event, or inventing a repair, owner, due date or status. Use **Supporting records** to
+  review source work orders and call notes. Click **Export to PDF**, then **Download PDF**, for a landscape copy of the
+  call dashboard. Page 1 shows availability tiles, completed work orders by shift, availability vs unplanned downtime,
+  and the top four reactive parent assets. Page 2 shows the four-week trends by parent asset and the action items for
+  the report day. The PDF reflects the selected department, date, shift and parent asset.
+  Browser **Print → Save as PDF** still produces the full page.
+
+### Business rules to confirm with actual daily exports
+
+- Exact FLD table headers, worksheet/table placement, report-date convention, availability format and whether
+  planned operating hours are present for weighted averages.
+- Fiix date-completed timestamps, work-order type labels for PM/reactive classification, and whether multiple rows
+  for one WO represent separate technician labor details or export duplication.
+- Ignition call ID uniqueness, duration units, call-time zone, and the machine-name values that should be reviewed
+  as line aliases.
+- The plant's overnight production-date rule, shift schedules by department, and the selected availability targets.
+
+Automated regression coverage:
+
+```powershell
+.venv\Scripts\python.exe -m pytest tests\test_daily_maintenance.py
+```
 
 ### Calendar weeks
 
@@ -283,7 +371,7 @@ This leaves a source-specific boundary: weekly Dayforce hours can shift into the
 
 ## Dayforce hours worked (automatic import)
 
-Dayforce time-entry reports (`.xlsx`, e.g. *Unauthorized Records Report* with **Show Time Entries**, **Status: All**) placed in `G:\Maintenance\$_Metrics\Dayforce Data` are imported by **Refresh Weekly Data** and the automatic scan.
+Dayforce time-entry reports (`.xlsx`, e.g. *Unauthorized Records Report* with **Show Time Entries**, **Status: All**) placed in its administrator-configured source folder are imported by **Refresh Now** and the background scan.
 
 - **Daily entries:** every daily time entry is stored with employee ID, date, punch in/out, job, pay code and hours.
 - **Re-importing:** a report covering the same dates replaces the earlier entries for those employees and dates.
@@ -328,7 +416,7 @@ PM Completion % is a **department KPI** and is not shown for individual technici
 
 | KPI | Formula |
 |---|---|
-| **Labor Efficiency %** | Qualifying Fiix `Time Spent` ÷ Dayforce hours worked × 100. Only WO Types marked *Counts toward labor* and mapped technicians are included. No % is shown when worked hours are 0. Weeks without Dayforce hours are left out of the ratio. |
+| **Labor Efficiency %** | Qualifying Fiix `Time Spent` ÷ Dayforce hours worked × 100. Only WO Types marked *Counts toward labor* and mapped technicians are included. No % is shown when worked hours are 0. A technician-week with Fiix hours but no Dayforce hours uses a 40-hour worked-hours estimate, so all Fiix hours count as logged. |
 | **Legacy First-Time Fix %** (Fiix Performance) | Preserved work-order-level repeat estimate. It is not reviewed incident-based FTF and must not be presented as verified incident success. |
 | **Incident FTF Rate** (First-Time Fix Incidents page) | Successful first-repair incidents ÷ assessed eligible incidents × 100. Incidents are classified/reviewed before assessment; only the initial repair owner/team and initial shift receive attribution. |
 | **PM Completion %** (department, per area) | % of open PMs closed: PMs Closed ÷ PMs Open × 100, from the weekly area entries. Reported **separately** for Final Assembly and SMT (separate KPI cards, trends and export columns); areas are never combined. No % is shown when no open PMs are entered. |
@@ -342,7 +430,7 @@ How levels are aggregated:
 
 - Shift and department figures are calculated from the underlying hours, work orders and individual calls. They are **never** a plain average of technician averages.
 - Rolling 4-week values pool the four weeks ending at the current week.
-- Labor Efficiency pairs each technician's Fiix hours with that technician's own Dayforce hours. **Department and shift Labor Efficiency exclude technicians marked Lead or inactive** in Administration → Technicians; those technicians still appear individually.
+- Labor Efficiency pairs each technician's Fiix hours with that technician's own Dayforce hours. A technician-week with Fiix hours but no Dayforce hours uses a 40-hour worked-hours estimate (`FALLBACK_WEEKLY_HOURS` in `kpi/labor_efficiency.py`). **Department and shift Labor Efficiency exclude technicians marked Lead or inactive** in Administration → Technicians; those technicians still appear individually.
 - **Only Dayforce-mapped data is included.** The maintenance department is the technicians mapped to a Dayforce record (imported or entered manually); a Crew alone does not qualify. Fiix work orders and Ignition calls from anyone else (other departments, unmapped or blank names) are excluded from every KPI and dashboard, but remain visible in Data Quality and in the Ignition page's *Excluded Calls* count. Technicians are included automatically once they appear in Dayforce.
 - **Inactive technicians with an End Date** are kept for all weeks up to and including the End Date week and excluded after it; inactive technicians without an End Date are excluded from all weeks.
 - PM Completion % (manual area entries) is not affected by Dayforce mapping.

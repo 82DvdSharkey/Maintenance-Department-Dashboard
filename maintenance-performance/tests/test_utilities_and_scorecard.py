@@ -24,6 +24,8 @@ def test_production_week_starts_sunday_2300():
     assert week_bounds(2026, 40)[0] == datetime(2026, 9, 27, 23, 0)
     assert shift_week(202601, -1) == 202552
     assert shift_week(202101, -1) == 202053  # 2020 has 53 ISO weeks
+    assert shift_week(202601, -1) == 202552
+    assert shift_week(202101, -1) == 202053  # 2020 has 53 ISO weeks
 
 
 def test_fiix_cleaning_handles_header_variants_and_missing_tech():

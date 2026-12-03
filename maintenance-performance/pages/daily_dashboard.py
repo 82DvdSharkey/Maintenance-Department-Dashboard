@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime, time, timedelta
+import re
 
 import pandas as pd
 import plotly.graph_objects as go
@@ -15,6 +16,7 @@ from ingestion.daily_reports import (
     reporting_date,
     save_daily_actions,
 )
+from reporting.daily_dashboard_pdf import DailyDashboardPdf, build_daily_dashboard_pdf
 
 NO_MATCH = "No matching maintenance activity found for this period."
 
@@ -640,21 +642,28 @@ def _chart_category(value) -> str:
     return text if text in CHART_CATEGORY_COLORS else "Other"
 
 
-def _shift_availability_tiles(
-    metrics: pd.DataFrame,
-    target: float,
-    green_target: float,
-    colors: dict[str, str],
-    manual: dict[str, float],
-) -> None:
-    st.markdown("**Availability by shift**")
-    for column, name in zip(st.columns(3), SHIFT_NAMES):
+def _shift_availability_values(metrics: pd.DataFrame, manual: dict[str, float]) -> dict[str, float | None]:
+    values: dict[str, float | None] = {}
+    for name in SHIFT_NAMES:
         value = None
         if not metrics.empty and "shift" in metrics:
             rows = metrics[metrics["shift"].fillna("").astype(str).str.strip() == name]
             value = _percent_average(rows, "availability_pct")[0] if not rows.empty else None
         if value is None:
             value = manual.get(name)
+        values[name] = value
+    return values
+
+
+def _shift_availability_tiles(
+    values: dict[str, float | None],
+    target: float,
+    green_target: float,
+    colors: dict[str, str],
+) -> None:
+    st.markdown("**Availability by shift**")
+    for column, name in zip(st.columns(3), SHIFT_NAMES):
+        value = values.get(name)
         if value is None:
             background, text = "#6b7280", "Not available"
         else:
@@ -709,16 +718,23 @@ def _concern_scatter(
     return fig
 
 
-def _shift_category_chart(day_orders: pd.DataFrame) -> go.Figure | None:
+def _shift_category_counts(day_orders: pd.DataFrame) -> pd.DataFrame:
+    """Unique completed work orders per shift and chart category; empty when no shift-assigned rows remain."""
     frame = day_orders[day_orders["shift"].isin(SHIFT_NAMES)] if not day_orders.empty else day_orders
     if frame.empty:
-        return None
+        return pd.DataFrame()
     frame = frame.assign(chart_category=frame["wo_type"].map(_chart_category))
     frame = frame[frame["chart_category"] != "Other"]
     if frame.empty:
-        return None
-    counts = frame.groupby(["shift", "chart_category"])["wo"].nunique().unstack(fill_value=0).reindex(
+        return pd.DataFrame()
+    return frame.groupby(["shift", "chart_category"])["wo"].nunique().unstack(fill_value=0).reindex(
         SHIFT_NAMES, fill_value=0)
+
+
+def _shift_category_chart(day_orders: pd.DataFrame) -> go.Figure | None:
+    counts = _shift_category_counts(day_orders)
+    if counts.empty:
+        return None
     fig = go.Figure()
     for category, color in CHART_CATEGORY_COLORS.items():
         if category in counts.columns:
@@ -758,6 +774,41 @@ def _reactive_asset_chart(reactive: pd.DataFrame, asset: str, rank: int) -> go.F
         yaxis={"title": "Sub-Asset"},
     )
     return fig
+
+
+def _reactive_ranking(reactive: pd.DataFrame) -> pd.DataFrame:
+    """Parent assets ranked by reactive work orders, then reactive labor hours (descending)."""
+    if reactive.empty:
+        return pd.DataFrame(columns=["parent_asset", "reactive_work_orders", "reactive_labor_hours"])
+    return reactive.dropna(subset=["parent_asset"]).groupby("parent_asset").agg(
+        reactive_work_orders=("wo", "nunique"),
+        reactive_labor_hours=("time_spent_hours", lambda values: values.sum(min_count=1)),
+    ).reset_index().sort_values(
+        ["reactive_work_orders", "reactive_labor_hours"], ascending=[False, False])
+
+
+def _render_pdf_export(data: DailyDashboardPdf) -> None:
+    """Prepare the PDF on demand and offer it for download; bytes are cached until the data changes."""
+    state_key = "daily_dashboard_pdf"
+    signature = data.fingerprint()
+    cached = st.session_state.get(state_key)
+    if cached and cached[0] != signature:
+        st.session_state.pop(state_key, None)
+        cached = None
+    if st.button("Export to PDF", key="daily_dashboard_pdf_prepare",
+                 help="Generate a landscape PDF: the call dashboard, then trends and action items."):
+        with st.spinner("Generating PDF…"):
+            st.session_state[state_key] = (signature, build_daily_dashboard_pdf(data))
+        cached = st.session_state[state_key]
+    if cached and cached[0] == signature:
+        filename = (f"{_file_slug(data.department)}_Daily_Maintenance_Call_Dashboard_"
+                    f"{data.report_day:%Y-%m-%d}_{_file_slug(data.shift)}_{_file_slug(data.parent)}.pdf")
+        st.download_button("Download PDF", data=cached[1], file_name=filename, mime="application/pdf",
+                           key="daily_dashboard_pdf_download")
+
+
+def _file_slug(value: str) -> str:
+    return re.sub(r"[^A-Za-z0-9]+", "_", value).strip("_")
 
 
 def _render_action_tracker(
@@ -1114,8 +1165,77 @@ def render(ctx) -> None:
         st.warning("Aliases mapped to multiple parent assets need review in Administration → Daily Sources & Mapping.")
 
     actions = daily_repository.load_daily_actions(ctx.engine, department, report_day, report_day)
+    shift_values = _shift_availability_values(day_metrics, manual_by_shift)
+    reactive = day_orders[day_orders["category"] == "Reactive"]
+    ranking = _reactive_ranking(reactive)
+    pdf_notes = []
+    if availability_is_manual:
+        pdf_notes.append(f"{shift} shift availability is the manual value from the Data Entry tab because FLD has "
+                         "no shift-level availability for this day.")
+    elif shift != "All shifts" and not fld_shift_available:
+        pdf_notes.append("FLD availability is available only as a daily value; shift-level availability is unavailable.")
+    if availability_basis:
+        pdf_notes.append(f"Availability method: {availability_basis}.")
+    if not current_source["fiix"]:
+        pdf_notes.append("Fiix has no dated successful report for this day. No work orders is not treated as zero activity.")
+    if not current_source["ignition"]:
+        pdf_notes.append("Ignition has no dated successful report for this day. No calls is not treated as zero activity.")
+    if unmapped:
+        pdf_notes.append("Unmapped FLD lines: " + ", ".join(unmapped[:30]) + ".")
+    actions_all = daily_repository.load_daily_actions(ctx.engine, department, date(2000, 1, 1), report_day)
+    action_dates = [value.date() for value in actions_all["report_date"].dropna()] if not actions_all.empty else []
+    history_start = min([trend_start - timedelta(days=TREND_WINDOW_DAYS),
+                         *(value - timedelta(days=IMPACT_WINDOW_DAYS) for value in action_dates)])
+    hist_metrics, hist_downtime = daily_repository.load_daily_fld(ctx.engine, department, history_start, report_day)
+    hist_metrics = _filter_shift(hist_metrics, shift)
+    hist_downtime = _filter_shift(hist_downtime, shift)
+    hist_orders = _add_reporting_fields(
+        daily_repository.load_daily_work_orders(ctx.engine, department, history_start - timedelta(days=1), report_day),
+        "date_completed", day_start, shift_windows)
+    hist_orders = _filter_shift(_in_window(hist_orders, "report_date", history_start, report_day), shift)
+    hist_orders = hist_orders.assign(category=hist_orders["wo_type"].map(
+        lambda value: _work_order_category(value, reactive_prefixes, pm_terms)))
+    hist_orders = hist_orders[hist_orders["wo_type"].map(
+        lambda value: _is_designated(value, reactive_prefixes, pm_terms))]
+    hist_calls = _add_reporting_fields(
+        daily_repository.load_daily_calls(ctx.engine, department, history_start - timedelta(days=1), report_day),
+        "call_time", day_start, shift_windows)
+    hist_calls = _filter_shift(_in_window(hist_calls, "report_date", history_start, report_day), shift)
+    coverage_all = _source_coverage(history, history_start, report_day)
+
+    asset_names = _parent_assets(mappings)
+    if parent != "All parent assets":
+        asset_names = [name for name in asset_names if _norm(name) == _norm(parent)]
+    asset_table = _asset_trend_table(
+        asset_names, mappings, hist_metrics, hist_downtime, hist_orders, hist_calls, actions_all,
+        trend_start, report_day)
+    trend_colors = _asset_trend_colors(
+        asset_names, mappings, hist_metrics, hist_downtime, hist_orders, hist_calls, trend_start, report_day)
+
     st.header(f"{department} Maintenance Call Dashboard")
-    _shift_availability_tiles(day_metrics, target, green_target, availability_colors, manual_by_shift)
+    _render_pdf_export(DailyDashboardPdf(
+        department=department,
+        report_day=report_day,
+        shift=shift,
+        parent=parent,
+        availability=shift_values,
+        target=target,
+        green_target=green_target,
+        status_colors=availability_colors,
+        shift_counts=_shift_category_counts(day_orders),
+        category_colors=CHART_CATEGORY_COLORS,
+        lines=lines,
+        reactive=reactive,
+        top_assets=list(ranking["parent_asset"].head(4)),
+        trend_window=f"Rolling 28 days: {trend_start:%Y-%m-%d} through {report_day:%Y-%m-%d}. Trend colours compare "
+                     "with the 28 days before; missing reports are excluded, not counted as zero.",
+        trend_table=asset_table,
+        trend_colors=trend_colors,
+        actions=(actions if parent == "All parent assets" or actions.empty
+                 else actions[actions["parent_asset"].map(_norm) == _norm(parent)]),
+        notes=pdf_notes,
+    ))
+    _shift_availability_tiles(shift_values, target, green_target, availability_colors)
 
     chart_left, chart_right = st.columns(2)
     with chart_left:
@@ -1139,15 +1259,10 @@ def render(ctx) -> None:
                        f"{green_target:g}%; Stable > {green_target:g}%.")
 
     st.subheader("Top four reactive parent assets")
-    reactive = day_orders[day_orders["category"] == "Reactive"]
     if reactive.empty:
         st.info("No reactive work orders are available for this period.")
     else:
-        ranking = reactive.dropna(subset=["parent_asset"]).groupby("parent_asset").agg(
-            reactive_work_orders=("wo", "nunique"),
-            reactive_labor_hours=("time_spent_hours", lambda values: values.sum(min_count=1)),
-        ).reset_index().sort_values(
-            ["reactive_work_orders", "reactive_labor_hours"], ascending=[False, False]).head(4)
+        ranking = ranking.head(4)
         chart_area, table_area = st.columns([3, 2])
         with chart_area:
             grid = st.columns(2)
@@ -1182,35 +1297,6 @@ def render(ctx) -> None:
     st.subheader("Four-week trends by parent asset")
     st.caption(f"Rolling 28 days: {trend_start:%Y-%m-%d} through {report_day:%Y-%m-%d} (inclusive). "
                "Missing or undated reports are excluded, not counted as zero.")
-    actions_all = daily_repository.load_daily_actions(ctx.engine, department, date(2000, 1, 1), report_day)
-    action_dates = [value.date() for value in actions_all["report_date"].dropna()] if not actions_all.empty else []
-    history_start = min([trend_start - timedelta(days=TREND_WINDOW_DAYS),
-                         *(value - timedelta(days=IMPACT_WINDOW_DAYS) for value in action_dates)])
-    hist_metrics, hist_downtime = daily_repository.load_daily_fld(ctx.engine, department, history_start, report_day)
-    hist_metrics = _filter_shift(hist_metrics, shift)
-    hist_downtime = _filter_shift(hist_downtime, shift)
-    hist_orders = _add_reporting_fields(
-        daily_repository.load_daily_work_orders(ctx.engine, department, history_start - timedelta(days=1), report_day),
-        "date_completed", day_start, shift_windows)
-    hist_orders = _filter_shift(_in_window(hist_orders, "report_date", history_start, report_day), shift)
-    hist_orders = hist_orders.assign(category=hist_orders["wo_type"].map(
-        lambda value: _work_order_category(value, reactive_prefixes, pm_terms)))
-    hist_orders = hist_orders[hist_orders["wo_type"].map(
-        lambda value: _is_designated(value, reactive_prefixes, pm_terms))]
-    hist_calls = _add_reporting_fields(
-        daily_repository.load_daily_calls(ctx.engine, department, history_start - timedelta(days=1), report_day),
-        "call_time", day_start, shift_windows)
-    hist_calls = _filter_shift(_in_window(hist_calls, "report_date", history_start, report_day), shift)
-    coverage_all = _source_coverage(history, history_start, report_day)
-
-    asset_names = _parent_assets(mappings)
-    if parent != "All parent assets":
-        asset_names = [name for name in asset_names if _norm(name) == _norm(parent)]
-    asset_table = _asset_trend_table(
-        asset_names, mappings, hist_metrics, hist_downtime, hist_orders, hist_calls, actions_all,
-        trend_start, report_day)
-    trend_colors = _asset_trend_colors(
-        asset_names, mappings, hist_metrics, hist_downtime, hist_orders, hist_calls, trend_start, report_day)
     st.caption("Trend colours compare this 28-day window with the 28 days before it. Green = positive trend, "
                "red = negative trend, yellow = no change (within 0.5 points or hours for availability, downtime "
                "and labor). Uncoloured = no FLD data in one of the windows.")
@@ -1306,6 +1392,5 @@ def render(ctx) -> None:
         day_downtime, actions, target, top_n)
     st.caption(
         "Maintenance summaries describe matching source records only; they do not attribute an FLD downtime event "
-        "to a work order or call. Use the browser Print command (Ctrl+P) and choose Save as PDF for the landscape "
-        "daily meeting view."
+        "to a work order or call. Use Export to PDF above for a landscape copy of the daily call dashboard, trends and action items."
     )

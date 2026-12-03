@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import pandas as pd
 
+# Worked-hours estimate for a technician-week with Fiix hours but no Dayforce hours.
+FALLBACK_WEEKLY_HOURS = 40.0
+
 
 def total_hours_worked(regular=0.0, overtime=0.0, other_paid=0.0, excluded=0.0) -> float:
     vals = [0.0 if v is None or pd.isna(v) else float(v) for v in (regular, overtime, other_paid, excluded)]
@@ -36,16 +39,18 @@ def qualifying_labor_rows(fiix: pd.DataFrame, max_hours_per_wo: float | None = N
 def labor_components(labor_rows: pd.DataFrame, dayforce: pd.DataFrame, keys: list[str]) -> pd.DataFrame:
     """Weekly-grain components.
 
-    ``le_logged_hours`` pairs each technician's Fiix hours with that technician's own Dayforce hours:
-    hours from technicians without Dayforce hours that week are shown as logged but not used in the ratio.
+    Each technician's Fiix hours are paired with that technician's own Dayforce hours. A technician-week
+    with Fiix hours but no Dayforce hours uses ``FALLBACK_WEEKLY_HOURS`` as its worked hours.
     """
     grain = list(dict.fromkeys(keys + ["technician_id"]))
     logged = labor_rows.groupby(grain, dropna=True).agg(logged_hours=("time_spent_hours", "sum")).reset_index()
     worked = dayforce.groupby(grain, dropna=True).agg(worked_hours=("total_hours_worked", "sum")).reset_index()
     per_tech = logged.merge(worked, on=grain, how="outer")
     per_tech["logged_hours"] = per_tech["logged_hours"].fillna(0.0)
-    has_worked = per_tech["worked_hours"].fillna(0) > 0
-    per_tech["le_logged_hours"] = per_tech["logged_hours"].where(has_worked, 0.0)
+    worked_hours = per_tech["worked_hours"].fillna(0.0)
+    estimated = (worked_hours <= 0) & (per_tech["logged_hours"] > 0)
+    per_tech["worked_hours"] = worked_hours.where(~estimated, FALLBACK_WEEKLY_HOURS)
+    per_tech["le_logged_hours"] = per_tech["logged_hours"]
     return (per_tech.groupby(keys, dropna=True)
             .agg(logged_hours=("logged_hours", "sum"),
                  worked_hours=("worked_hours", lambda s: s.sum(min_count=1)),

@@ -20,13 +20,16 @@
   "daily_sources": {
     "FA": {
       "fiix": {
-        "directory": "G:\\Maintenance\\$_Metrics\\Daily Data\\Fiix\\2026\\November",
+        "directory": "G:\\Maintenance\\$_Metrics\\Daily Data\\Fiix\\2026\\December",
+        "patterns": [
+          "*.csv"
+        ],
         "ff_groups": [
           "FA"
         ]
       },
       "fld": {
-        "directory": "G:\\Maintenance\\$_Metrics\\Daily Data\\FLD\\2026\\November",
+        "directory": "G:\\Maintenance\\$_Metrics\\Daily Data\\FLD\\2026\\December",
         "patterns": [
           "Availability\\*.xlsx",
           "DT\\*.xlsx"
@@ -63,7 +66,7 @@
         ]
       },
       "ignition": {
-        "directory": "G:\\Maintenance\\$_Metrics\\Daily Data\\Ignition\\2026\\November",
+        "directory": "G:\\Maintenance\\$_Metrics\\Daily Data\\Ignition\\2026\\December",
         "patterns": [
           "*.xlsx"
         ],
@@ -90,14 +93,17 @@
     },
     "SMT": {
       "fiix": {
-        "directory": "G:\\Maintenance\\$_Metrics\\Daily Data\\Fiix\\2026\\November",
+        "directory": "G:\\Maintenance\\$_Metrics\\Daily Data\\Fiix\\2026\\December",
+        "patterns": [
+          "*.csv"
+        ],
         "ff_groups": [
           "SMT",
           "POST SMT"
         ]
       },
       "fld": {
-        "directory": "G:\\Maintenance\\$_Metrics\\Daily Data\\FLD\\2026\\November",
+        "directory": "G:\\Maintenance\\$_Metrics\\Daily Data\\FLD\\2026\\December",
         "patterns": [
           "Availability\\*.xlsx",
           "DT\\*.xlsx"
@@ -132,7 +138,7 @@
         ]
       },
       "ignition": {
-        "directory": "G:\\Maintenance\\$_Metrics\\Daily Data\\Ignition\\2026\\November",
+        "directory": "G:\\Maintenance\\$_Metrics\\Daily Data\\Ignition\\2026\\December",
         "patterns": [
           "*.xlsx"
         ],

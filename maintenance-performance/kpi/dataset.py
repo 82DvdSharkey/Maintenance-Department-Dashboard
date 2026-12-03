@@ -173,7 +173,9 @@ def focus_factories_for_ff_groups(ff_groups: list[str]) -> list[str]:
 def apply_filters(base: BaseData, state: FilterState) -> KPIInputs:
     s = base.app_settings
     fiix_all = base.fiix[_fiix_mask(base.fiix, state)]
+    # Technician metrics only count technicians in scope (active, or inactive through their End Date week).
     fiix = fiix_all[~fiix_all["non_department"]]
+    fiix = fiix[technician_in_scope(fiix, base.technicians)]
     ftf = base.ftf_eval[_fiix_mask(base.ftf_eval, state) & ~base.ftf_eval["non_department"]]
     # First-Time Fix is a technician metric: only technicians in scope (active, or inactive up to End Date).
     ftf = ftf[technician_in_scope(ftf, base.technicians)]
@@ -187,8 +189,12 @@ def apply_filters(base: BaseData, state: FilterState) -> KPIInputs:
         selected = [factory.strip().casefold() for factory in focus_factories]
         calls_mask &= factories.isin(selected)
     calls_all = base.calls[calls_mask]
+    # Calls with no technician stay in department totals; attributed calls must be in scope.
+    attributed = calls_all["technician_id"].notna()
+    calls_all = calls_all[~attributed | technician_in_scope(calls_all, base.technicians)]
     labor_rows = qualifying_labor_rows(fiix, float(s.get("max_time_spent_hours_per_wo") or 0) or None)
     dayforce = base.dayforce[weekly_mask(base.dayforce)]
+    dayforce = dayforce[technician_in_scope(dayforce, base.technicians)]
     pm_done = completed_pm_rows(fiix, bool(s.get("ftf_exclude_duplicates", True)),
                                 bool(s.get("ftf_exclude_admin_closures", True)))
     return KPIInputs(

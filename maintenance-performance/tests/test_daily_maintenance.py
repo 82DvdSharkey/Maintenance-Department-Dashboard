@@ -1,5 +1,6 @@
 import json
 from datetime import date, datetime, timedelta
+from io import BytesIO
 
 import pandas as pd
 import pytest
@@ -40,6 +41,7 @@ from pages.daily_dashboard import (
     _shift_category_chart,
     _trend_status,
 )
+from reporting.daily_dashboard_pdf import DailyDashboardPdf, build_daily_dashboard_pdf
 
 SHIFT_WINDOWS = {
     "1st": ["07:00", "15:00"],
@@ -106,6 +108,45 @@ def test_shift_chart_excludes_other_work_order_types():
     figure = _shift_category_chart(orders)
     assert [trace.name for trace in figure.data] == ["Reactive-ENG"]
     assert _shift_category_chart(orders[orders["wo_type"] == "Other"]) is None
+
+
+def test_daily_dashboard_pdf_is_two_landscape_pages_and_survives_missing_data():
+    pypdf = pytest.importorskip("pypdf")
+    populated = DailyDashboardPdf(
+        department="FA", report_day=date(2026, 11, 19), shift="All shifts", parent="All parent assets",
+        availability={"1st": 91.2, "2nd": 78.0, "3rd": None}, target=80.0, green_target=88.5,
+        status_colors={"red": "#dc2626", "yellow": "#f59e0b", "green": "#16a34a"},
+        shift_counts=pd.DataFrame({"Reactive": [2, 1, 0]}, index=["1st", "2nd", "3rd"]),
+        category_colors={"Reactive": "#e07b39"},
+        lines=pd.DataFrame({"parent_asset": ["Line $1", "Line 2"], "availability_pct": [91.0, 79.0],
+                            "unplanned_downtime_hours": [1.5, 4.0]}),
+        reactive=pd.DataFrame({"parent_asset": ["Line $1", "Line $1"], "sub_asset": ["Robot", None],
+                               "wo": ["1", "2"]}),
+        top_assets=["Line $1", "Line 2"], trend_window="Rolling 28 days: 2026-10-23 through 2026-11-19.",
+        trend_table=pd.DataFrame({"Parent asset": ["Line $1", "Line 2"], "Availability (%)": [91.0, None],
+                                  "Reactive work orders": [3, 0]}),
+        trend_colors=pd.DataFrame({"Availability (%)": ["green", None], "Reactive work orders": ["red", None]}),
+        actions=pd.DataFrame({"parent_asset": ["Line $1"], "action": ["Replace robot gripper"], "owner": ["J. Doe"],
+                              "due_date": [date(2026, 11, 25)], "status": ["Open"],
+                              "follow_up_notes": [None]}),
+        notes=["Availability method: test."],
+    )
+    pdf_bytes = build_daily_dashboard_pdf(populated)
+    assert pdf_bytes.startswith(b"%PDF")
+    reader = pypdf.PdfReader(BytesIO(pdf_bytes))
+    assert len(reader.pages) == 2
+    for page in reader.pages:
+        assert float(page.mediabox.width) > float(page.mediabox.height)
+
+    empty = DailyDashboardPdf(
+        department="SMT", report_day=date(2026, 11, 19), shift="1st", parent="All parent assets",
+        availability={"1st": None, "2nd": None, "3rd": None}, target=80.0, green_target=88.5,
+        status_colors={"red": "#dc2626", "yellow": "#f59e0b", "green": "#16a34a"},
+        shift_counts=pd.DataFrame(), category_colors={}, lines=pd.DataFrame(columns=[
+            "parent_asset", "availability_pct", "unplanned_downtime_hours"]),
+        reactive=pd.DataFrame(columns=["parent_asset", "sub_asset", "wo"]), top_assets=[],
+    )
+    assert build_daily_dashboard_pdf(empty).startswith(b"%PDF")
 
 
 def test_designated_filter_keeps_chart_categories_such_as_consumables():
