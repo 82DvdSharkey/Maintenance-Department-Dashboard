@@ -124,22 +124,35 @@ def _add_reporting_fields(
     return result
 
 
-def _mapped_aliases(mappings: pd.DataFrame, asset: str) -> tuple[set[str], set[str]]:
+def _mapped_rows(mappings: pd.DataFrame, asset: str) -> pd.DataFrame:
     if mappings.empty:
-        return set(), set()
-    rows = mappings[
+        return mappings
+    return mappings[
         mappings["included"].fillna(False).astype(bool)
         & (mappings["parent_asset"].map(_norm) == _norm(asset))
     ]
-    lines, aliases = set(), set()
-    for _, row in rows.iterrows():
-        line = str(row["fld_line_name"])
-        lines.add(_norm(line))
-        aliases.add(_norm(line))
-        aliases.add(_norm(asset))
-        aliases.update(_norm(value) for value in str(row.get("aliases") or "").replace("\n", ",").split(",")
-                       if _norm(value))
-    return lines, aliases
+
+
+def _mapped_aliases(mappings: pd.DataFrame, asset: str) -> set[str]:
+    """Normalized FLD line names mapped to a parent asset."""
+    return {_norm(row["fld_line_name"]) for _, row in _mapped_rows(mappings, asset).iterrows()}
+
+
+def _text(value) -> str:
+    return "" if value is None or pd.isna(value) else str(value)
+
+
+def _area_key(value) -> str:
+    return "".join(char for char in _text(value).casefold() if char.isalnum())
+
+
+def _mapped_area_keys(mappings: pd.DataFrame, asset: str) -> set[str]:
+    """Ignition AreaName values mapped to a parent asset, from its Aliases field."""
+    keys = set()
+    for _, row in _mapped_rows(mappings, asset).iterrows():
+        keys.update(_area_key(value) for value in _text(row.get("aliases")).replace("\n", ",").split(","))
+    keys.discard("")
+    return keys
 
 
 def _asset_activity(
@@ -149,9 +162,9 @@ def _asset_activity(
     calls: pd.DataFrame,
     downtime: pd.DataFrame,
 ) -> tuple[str, pd.DataFrame, pd.DataFrame]:
-    lines, aliases = _mapped_aliases(mappings, asset)
+    lines = _mapped_aliases(mappings, asset)
     orders = work_orders[work_orders["parent_asset"].map(_norm) == _norm(asset)].copy()
-    ignition = calls[calls["line_name"].map(_norm).isin(aliases)].copy()
+    ignition = calls[calls["area_name"].map(_area_key).isin(_mapped_area_keys(mappings, asset))].copy()
     pieces = []
     if not orders.empty:
         unique_wo = orders["wo"].nunique()
@@ -471,11 +484,12 @@ def _asset_window_measures(
     end: date,
 ) -> dict:
     """Measures for one parent asset over an inclusive date window, using its mapped FLD lines and aliases."""
-    lines, aliases = _mapped_aliases(mappings, asset)
+    lines = _mapped_aliases(mappings, asset)
     fld = _in_window(metrics[metrics["line_name"].map(_norm).isin(lines)], "report_date", start, end)
     fld_downtime = _in_window(downtime[downtime["line_name"].map(_norm).isin(lines)], "report_date", start, end)
     asset_orders = _in_window(orders[orders["parent_asset"].map(_norm) == _norm(asset)], "report_date", start, end)
-    asset_calls = _in_window(calls[calls["line_name"].map(_norm).isin(aliases)], "report_date", start, end)
+    asset_calls = _in_window(
+        calls[calls["area_name"].map(_area_key).isin(_mapped_area_keys(mappings, asset))], "report_date", start, end)
     downtime_total = None
     if not fld_downtime.empty:
         downtime_total = _number(pd.to_numeric(fld_downtime["duration_hours"], errors="coerce").sum(min_count=1))
@@ -1040,8 +1054,7 @@ def render(ctx) -> None:
     orders = orders[orders["wo_type"].map(lambda value: _is_designated(value, reactive_prefixes, pm_terms))]
     if parent != "All parent assets":
         orders = orders[orders["parent_asset"].map(_norm) == _norm(parent)]
-        _, aliases = _mapped_aliases(mappings, parent)
-        calls = calls[calls["line_name"].map(_norm).isin(aliases)]
+        calls = calls[calls["area_name"].map(_area_key).isin(_mapped_area_keys(mappings, parent))]
     if shift != "All shifts":
         orders = orders[orders["shift"] == shift] if orders["shift"].notna().any() else orders.iloc[0:0]
         calls = calls[calls["shift"] == shift] if calls["shift"].notna().any() else calls.iloc[0:0]
@@ -1334,7 +1347,7 @@ def render(ctx) -> None:
     if parent == "All parent assets":
         st.info("Select a parent asset above to show its weekly trend charts and daily detail.")
     else:
-        line_names, alias_names = _mapped_aliases(mappings, parent)
+        line_names = _mapped_aliases(mappings, parent)
         trend_metrics = _in_window(
             hist_metrics[hist_metrics["line_name"].map(_norm).isin(line_names)], "report_date", trend_start, report_day)
         trend_downtime = _in_window(
@@ -1343,7 +1356,8 @@ def render(ctx) -> None:
             hist_orders[hist_orders["parent_asset"].map(_norm) == _norm(parent)], "report_date", trend_start, report_day)
         trend_orders = trend_orders[trend_orders["category"].isin(["Reactive", "PM"])]
         trend_calls = _in_window(
-            hist_calls[hist_calls["line_name"].map(_norm).isin(alias_names)], "report_date", trend_start, report_day)
+            hist_calls[hist_calls["area_name"].map(_area_key).isin(_mapped_area_keys(mappings, parent))],
+            "report_date", trend_start, report_day)
         cover = _source_coverage(history, trend_start, report_day)
         trend, averages = _four_week_table(
             trend_metrics, trend_downtime, trend_orders, trend_calls, cover, report_day)

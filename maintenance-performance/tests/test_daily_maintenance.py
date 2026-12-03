@@ -37,7 +37,9 @@ from pages.daily_dashboard import (
     _filter_shift,
     _four_week_table,
     _is_designated,
+    _area_key,
     _line_metrics,
+    _mapped_area_keys,
     _shift_category_chart,
     _trend_status,
 )
@@ -403,7 +405,7 @@ def test_four_week_averages_use_valid_days_and_report_coverage():
 
 
 def test_asset_trend_applies_window_and_shift_to_parent_asset_records():
-    mappings = pd.DataFrame([{"parent_asset": "Oven 1", "fld_line_name": "FA L1", "aliases": "", "included": True}])
+    mappings = pd.DataFrame([{"parent_asset": "Oven 1", "fld_line_name": "FA L1", "aliases": "Oven1", "included": True}])
     metrics = pd.DataFrame({
         "line_name": ["FA L1", "FA L1", "FA L1", "FA L2"],
         "report_date": pd.to_datetime(["2026-11-01", "2026-11-02", "2026-11-10", "2026-11-02"]),
@@ -421,7 +423,7 @@ def test_asset_trend_applies_window_and_shift_to_parent_asset_records():
         "shift": ["2nd", "3rd", "2nd", "2nd", "2nd"],
     })
     calls = pd.DataFrame({
-        "line_name": ["FA L1", "FA L1"], "record_id": ["10", "11"],
+        "line_name": ["FA L1", "FA L1"], "area_name": ["Oven 1", "Oven 1"], "record_id": ["10", "11"],
         "report_date": [date(2026, 11, 2), date(2026, 11, 2)], "shift": ["2nd", "3rd"],
     })
 
@@ -463,7 +465,7 @@ def test_action_impact_uses_covered_days_and_stops_at_report_date():
         "time_spent_hours": [1.0, 1.0, 1.0],
         "shift": ["2nd", "2nd", "2nd"],
     })
-    calls = pd.DataFrame(columns=["line_name", "record_id", "report_date", "shift"])
+    calls = pd.DataFrame(columns=["line_name", "area_name", "record_id", "report_date", "shift"])
     coverage = {"fiix": {date(2026, 11, 1), date(2026, 11, 2), date(2026, 11, 6), date(2026, 11, 7)},
                 "ignition": set()}
 
@@ -479,6 +481,17 @@ def test_action_impact_uses_covered_days_and_stops_at_report_date():
     assert row["FLD days after"] == 1
 
 
+def test_missing_area_name_never_matches_asset_without_aliases():
+    mappings = pd.DataFrame([
+        {"fld_line_name": "cvpm", "parent_asset": "CVPM", "aliases": None, "included": True},
+        {"fld_line_name": "u5", "parent_asset": "Universal5", "aliases": "U5, Ultra 5", "included": True},
+    ])
+    assert _area_key(None) == ""
+    assert _area_key(float("nan")) == ""
+    assert _mapped_area_keys(mappings, "CVPM") == set()
+    assert _mapped_area_keys(mappings, "Universal5") == {"u5", "ultra5"}
+
+
 def test_action_summary_matches_only_configured_parent_and_alias_records():
     mappings = pd.DataFrame([{
         "fld_line_name": "Line A", "parent_asset": "Press 1", "aliases": "A-ONE", "included": True,
@@ -491,9 +504,11 @@ def test_action_summary_matches_only_configured_parent_and_alias_records():
         "completion_notes": "", "sub_asset": "",
     }])
     calls = pd.DataFrame([{
-        "record_id": 1, "line_name": "A-ONE", "event_description": "sensor alarm",
+        "record_id": 1, "line_name": "A-ONE", "area_name": "A-ONE", "event_description": "sensor alarm",
     }, {
-        "record_id": 2, "line_name": "Unknown", "event_description": "unmatched",
+        "record_id": 2, "line_name": "Unknown", "area_name": "Unknown", "event_description": "unmatched",
+    }, {
+        "record_id": 3, "line_name": "A-ONE", "area_name": "Other Area", "event_description": "line name only",
     }])
     downtime = pd.DataFrame([{"line_name": "Line A", "station": "Station 1"}])
     summary, matched_wos, matched_calls = _asset_activity(
@@ -502,6 +517,7 @@ def test_action_summary_matches_only_configured_parent_and_alias_records():
     assert "Verified cycle" in summary
     assert "Station 1" in summary
     assert len(matched_wos) == 1 and len(matched_calls) == 1
+    assert list(matched_calls["record_id"]) == [1]
     no_match, _, _ = _asset_activity("Missing", mappings, work_orders, calls, downtime)
     assert no_match == NO_MATCH
 

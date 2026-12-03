@@ -84,6 +84,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
                 "columns": {
                     "call_id": "ID",
                     "line_name": "IgnMachineName",
+                    "area_name": "AreaName",
                     "event_description": "EventDescription",
                     "technician": "TechName",
                     "call_type": "CallType",

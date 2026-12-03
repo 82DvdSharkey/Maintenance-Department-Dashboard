@@ -199,6 +199,7 @@ class DailyIgnitionCall(Base):
     department = Column(String, nullable=False)
     call_id = Column(String)
     line_name = Column(String)
+    area_name = Column(String)
     event_description = Column(Text)
     technician = Column(String)
     call_type = Column(String)

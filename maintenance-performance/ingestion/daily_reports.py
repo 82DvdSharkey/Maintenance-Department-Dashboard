@@ -422,6 +422,7 @@ def _ignition_payload(path: Path, config: dict, day_start: str) -> tuple[list[di
             record = {
                 "call_id": _identifier(row.get("call_id")),
                 "line_name": _clean(row.get("line_name")),
+                "area_name": _clean(row.get("area_name")),
                 "event_description": _clean(row.get("event_description")),
                 "technician": _clean(row.get("technician")),
                 "call_type": call_type,
