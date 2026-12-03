@@ -289,6 +289,8 @@ function sanitizeSettings(data: unknown): DashboardSettings {
 }
 
 function App() {
+  const dailyDashboardUrl = import.meta.env.VITE_DAILY_DASHBOARD_URL
+    || `${window.location.protocol}//${window.location.hostname}:8501/daily`
   const [activePage, setActivePage] = useState<PageView>('page1')
   const [trendView, setTrendView] = useState<TrendView>('daily')
   const [maintenanceRows, setMaintenanceRows] = useState<MaintenanceRecord[]>(() => {
@@ -748,6 +750,14 @@ function App() {
         </div>
 
         <div className="fa-header-right">
+          <a
+            className="small-btn daily-dashboard-link"
+            href={dailyDashboardUrl}
+            target="_blank"
+            rel="noreferrer"
+          >
+            Open Daily FA / SMT Dashboard
+          </a>
           <div className="shift-indicators" role="group" aria-label="Shift condition indicators">
             <button type="button" className={`shift-btn ${shiftStates['1']}`} onClick={() => updateFilter('shift', filters.shift === '1' ? 'All' : '1')}>
               1st Shift ({shiftStats['1']})

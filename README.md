@@ -2,6 +2,15 @@
 
 Integrated manufacturing dashboard that combines production performance (IG) and maintenance execution (Fiix) to track KPI compliance and line-level risk.
 
+## Scheduled Daily FA / SMT reporting
+
+The existing React dashboard remains available for its CSV upload/paste workflow. For network-folder collection,
+Excel imports and scheduled operation, use the Windows-capable Streamlit server application in
+[`maintenance-performance`](./maintenance-performance/README.md). Start it with
+`.venv\Scripts\activate` and `streamlit run app.py` from that folder; configure company folders in the app's
+Administration page. The React header includes **Open Daily FA / SMT Dashboard**, which defaults to the same host
+on port 8501. Set `VITE_DAILY_DASHBOARD_URL` at Vite build/dev time to use another internal URL.
+
 ## Primary KPI Targets
 
 - OEE target: 81.5%
@@ -77,7 +86,8 @@ Templates:
 
 ## Assumptions
 
-- Native .xlsx import is not enabled; use CSV export or paste tab-delimited rows.
+- This React upload/paste workflow accepts CSV or tab-delimited text; the companion Streamlit application handles
+  network sources and Excel files.
 - Shift values normalize to 1, 2, 3, or Other.
 - Percent fields may be provided as 0-1 or 0-100 and are normalized automatically.
 - Description category mapping uses keyword heuristics and can be extended in code.

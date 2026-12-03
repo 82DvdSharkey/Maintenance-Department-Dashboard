@@ -141,6 +141,12 @@
   cursor: pointer;
 }
 
+.daily-dashboard-link {
+  color: #fff;
+  text-align: center;
+  text-decoration: none;
+}
+
 .page-toggle button.active {
   background: #991b1b;
 }
