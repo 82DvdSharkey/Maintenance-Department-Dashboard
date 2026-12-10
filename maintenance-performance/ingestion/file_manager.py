@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import hashlib
+import os
+import stat
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -83,6 +85,26 @@ def scan_source_files(spec: SourceSpec, settings: dict) -> list[Path]:
     if spec.sort_by_modified:
         return sorted(files, key=lambda p: (p.stat().st_mtime, p.name))
     return sorted(files, key=_sort_key)
+
+
+def source_scan_warning(spec: SourceSpec, settings: dict) -> str | None:
+    directory = str(settings.get(spec.dir_setting) or "").strip()
+    if not directory:
+        return f"{spec.label}: source folder is not configured."
+    root = Path(directory)
+    try:
+        if not stat.S_ISDIR(root.stat().st_mode):
+            return f"{spec.label}: source path is not a folder: {directory}"
+        with os.scandir(root):
+            pass
+        if not scan_source_files(spec, settings):
+            return (f"{spec.label}: No files match the configured patterns in {directory}. "
+                    "Check the folder and file patterns in Administration → Data Sources.")
+    except FileNotFoundError:
+        return f"{spec.label}: source folder not found: {directory}"
+    except (OSError, ValueError) as exc:
+        return f"{spec.label}: unable to scan {directory}: {exc}"
+    return None
 
 
 def _file_identity(path: Path) -> tuple[datetime, int, str]:

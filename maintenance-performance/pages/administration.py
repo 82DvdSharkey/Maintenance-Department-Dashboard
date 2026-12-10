@@ -22,7 +22,9 @@ from database.database import (
     save_settings,
     set_app_setting,
 )
-from ingestion.file_manager import SOURCES, pending_files, rebuild_database, refresh_weekly_data, scan_source_files
+from ingestion.file_manager import (
+    SOURCES, pending_files, rebuild_database, refresh_weekly_data, scan_source_files, source_scan_warning,
+)
 from ingestion.daily_reports import refresh_daily_sources, save_asset_mappings
 from kpi import data_quality as dq
 from ui.components import show_table
@@ -142,6 +144,8 @@ def _sources(ctx) -> None:
         total = len(scan_source_files(spec, ctx.settings))
         col.metric(f"{spec.label} files found", total, help=f"{len(pending[name])} not yet imported")
         col.caption(f"{len(pending[name])} new file(s) pending import")
+        if warning := source_scan_warning(spec, ctx.settings):
+            col.warning(warning)
     if st.button("Refresh Now", icon=":material/sync:", key="admin_refresh"):
         bar = st.progress(0.0)
         outcomes = refresh_weekly_data(ctx.engine, ctx.settings,

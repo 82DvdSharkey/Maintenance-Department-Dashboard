@@ -300,6 +300,17 @@ def _click(app, label):
     assert not app.exception
 
 
+def test_admin_data_sources_displays_missing_folder_warnings(password_app):
+    app = password_app
+    app.switch_page("admin.py").run()
+
+    assert not app.exception
+    warnings = [item.value for item in app.warning]
+    assert any("Fiix: source folder not found" in item for item in warnings)
+    assert any("Ignition: source folder not found" in item for item in warnings)
+    assert any("Dayforce: source folder not found" in item for item in warnings)
+
+
 def test_menu_setup_unlock_cancel_replacement_and_new_session(password_app, password_engine, tmp_path):
     from database.page_access import load_page_password, pages_unlocked
 

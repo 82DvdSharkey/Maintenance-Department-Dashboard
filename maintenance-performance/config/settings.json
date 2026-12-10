@@ -1,33 +1,28 @@
 {
-  "fiix_source_dir": "",
-  "ignition_source_dir": "",
-  "dayforce_source_dir": "",
-  "dayforce_file_patterns": [
-    "*.xlsx",
-    "*/*.xlsx"
-  ],
+  "fiix_source_dir": "G:\\Maintenance\\$_Metrics\\Fiix\\Weekly Reports",
+  "ignition_source_dir": "G:\\Maintenance\\$_Metrics\\IGN Call Data",
+  "dayforce_source_dir": "G:\\Maintenance\\$_Metrics\\Dayforce Data",
   "fiix_file_patterns": [
+    "*.csv",
     "*/*.csv"
   ],
   "ignition_file_patterns": [
+    "*.xlsx",
+    "*.xls",
     "*/*.xlsx",
     "*/*.xls"
+  ],
+  "dayforce_file_patterns": [
+    "*.xlsx",
+    "*/*.xlsx"
   ],
   "ignition_sheet_name": "Dataset 1",
   "database_path": "data/maintenance_metrics.db",
   "week_start_offset_hours": 1.0,
   "department_name": "Final Assembly Maintenance",
+  "bootstrap_admin_email": "",
   "daily_sources": {
     "FA": {
-      "fiix": {
-        "directory": "G:\\Maintenance\\$_Metrics\\Daily Data\\Fiix\\2026\\December",
-        "patterns": [
-          "*.csv"
-        ],
-        "ff_groups": [
-          "FA"
-        ]
-      },
       "fld": {
         "directory": "G:\\Maintenance\\$_Metrics\\Daily Data\\FLD\\2026\\December",
         "patterns": [
@@ -35,6 +30,7 @@
           "DT\\*.xlsx"
         ],
         "sheet": "",
+        "report_date_column": "Report Date",
         "metrics_columns": {
           "line_name": "line name",
           "availability": "Availability",
@@ -65,11 +61,51 @@
           "u1"
         ]
       },
+      "fiix": {
+        "directory": "G:\\Maintenance\\$_Metrics\\Daily Data\\Fiix\\2026\\December",
+        "patterns": [
+          "*.csv"
+        ],
+        "sheet": "",
+        "columns": {
+          "wo": "WO",
+          "wo_type": "WO Type",
+          "ff_group": "FF Group",
+          "tl": "TL",
+          "parent_asset": "Parent Asset",
+          "sub_asset": "Asset",
+          "task_description": "Task Description",
+          "completion_notes": "Task Notes Completion",
+          "technician": "Completed By",
+          "time_spent": "Time Spent",
+          "date_created": "Date Created",
+          "date_completed": "Date Completed",
+          "status": "Status"
+        },
+        "ff_groups": [
+          "FA"
+        ]
+      },
       "ignition": {
         "directory": "G:\\Maintenance\\$_Metrics\\Daily Data\\Ignition\\2026\\December",
         "patterns": [
           "*.xlsx"
         ],
+        "sheet": "Dataset 1",
+        "columns": {
+          "call_id": "ID",
+          "line_name": "IgnMachineName",
+          "area_name": "AreaName",
+          "event_description": "EventDescription",
+          "technician": "TechName",
+          "call_type": "CallType",
+          "focus_factory": "FocusFactory",
+          "call_time": "CallTime",
+          "call_duration_seconds": "RawCallDuration",
+          "ack_duration_seconds": "RawAckDuration",
+          "response_duration_seconds": "RawResponseDuration",
+          "repair_duration_seconds": "RawRepairDuration"
+        },
         "focus_factories": [
           "DAS1"
         ],
@@ -92,16 +128,6 @@
       }
     },
     "SMT": {
-      "fiix": {
-        "directory": "G:\\Maintenance\\$_Metrics\\Daily Data\\Fiix\\2026\\December",
-        "patterns": [
-          "*.csv"
-        ],
-        "ff_groups": [
-          "SMT",
-          "POST SMT"
-        ]
-      },
       "fld": {
         "directory": "G:\\Maintenance\\$_Metrics\\Daily Data\\FLD\\2026\\December",
         "patterns": [
@@ -109,6 +135,7 @@
           "DT\\*.xlsx"
         ],
         "sheet": "",
+        "report_date_column": "Report Date",
         "metrics_columns": {
           "line_name": "line name",
           "availability": "Availability",
@@ -137,11 +164,52 @@
           "underfill"
         ]
       },
+      "fiix": {
+        "directory": "G:\\Maintenance\\$_Metrics\\Daily Data\\Fiix\\2026\\December",
+        "patterns": [
+          "*.csv"
+        ],
+        "sheet": "",
+        "columns": {
+          "wo": "WO",
+          "wo_type": "WO Type",
+          "ff_group": "FF Group",
+          "tl": "TL",
+          "parent_asset": "Parent Asset",
+          "sub_asset": "Asset",
+          "task_description": "Task Description",
+          "completion_notes": "Task Notes Completion",
+          "technician": "Completed By",
+          "time_spent": "Time Spent",
+          "date_created": "Date Created",
+          "date_completed": "Date Completed",
+          "status": "Status"
+        },
+        "ff_groups": [
+          "SMT",
+          "POST SMT"
+        ]
+      },
       "ignition": {
         "directory": "G:\\Maintenance\\$_Metrics\\Daily Data\\Ignition\\2026\\December",
         "patterns": [
           "*.xlsx"
         ],
+        "sheet": "Dataset 1",
+        "columns": {
+          "call_id": "ID",
+          "line_name": "IgnMachineName",
+          "area_name": "AreaName",
+          "event_description": "EventDescription",
+          "technician": "TechName",
+          "call_type": "CallType",
+          "focus_factory": "FocusFactory",
+          "call_time": "CallTime",
+          "call_duration_seconds": "RawCallDuration",
+          "ack_duration_seconds": "RawAckDuration",
+          "response_duration_seconds": "RawResponseDuration",
+          "repair_duration_seconds": "RawRepairDuration"
+        },
         "focus_factories": [
           "SMT",
           "Post-SMT"

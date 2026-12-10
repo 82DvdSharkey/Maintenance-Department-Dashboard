@@ -10,7 +10,7 @@ from sqlalchemy.engine import Engine
 
 from database.database import get_app_settings, get_data_version, load_settings
 from ingestion.daily_reports import refresh_daily_sources
-from ingestion.file_manager import refresh_weekly_data
+from ingestion.file_manager import SOURCES, refresh_weekly_data, source_scan_warning
 
 CHECK_SECONDS = 60
 _THREAD_LOCK = threading.Lock()
@@ -64,6 +64,9 @@ def auto_refresh(engine: Engine, settings: dict, loaded_version: int) -> None:
     interval = int(get_app_settings(engine).get("auto_refresh_minutes", 15) or 0)
     if _STATE["last_error"]:
         st.warning(f"Background import error: {_STATE['last_error']}")
+    for spec in SOURCES.values():
+        if warning := source_scan_warning(spec, settings):
+            st.warning(warning)
     if get_data_version(engine) != loaded_version:
         st.rerun(scope="app")
     if interval:

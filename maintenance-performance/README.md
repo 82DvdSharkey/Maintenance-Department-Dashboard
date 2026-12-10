@@ -234,8 +234,14 @@ The Streamlit process must run under a Windows account that has read access to t
 for example `\\server\shared-folder\reports`. Do not put credentials in the path or settings file.
 
 Patterns are relative to the configured folder and may include subfolders (for example `**/*.xlsx`). The existing
-weekly sources and the new daily sources have separate settings. A new year or reporting folder is picked up by
-the configured pattern without a code change.
+weekly sources and the new daily sources have separate settings. To pick up new year folders automatically,
+configure the parent of the year folders and include a subfolder pattern such as `*/*.csv` for Fiix or
+`*/*.xlsx, */*.xls` for Ignition. Add `*.csv`, `*.xlsx`, or `*.xls` as appropriate when reports also sit
+directly in the configured folder. A path ending in a specific year will not scan the next year automatically.
+
+Administrators see warnings in the sidebar and **Administration → Data Sources** when a weekly source folder
+is unconfigured, inaccessible, or has no files matching its patterns. A folder with matching files may still
+have no new reports; check the pending count and Import History for the latest imported weeks.
 
 ## How weekly file ingestion works
 

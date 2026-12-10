@@ -15,9 +15,79 @@ from database.repository import (
     save_dayforce_week,
     save_pm_status_week,
 )
-from ingestion.file_manager import SourceSpec, _already_imported, _file_identity, import_file
+from ingestion.file_manager import (
+    SOURCES, SourceSpec, _already_imported, _file_identity, import_file, scan_source_files, source_scan_warning,
+)
 from kpi.labor_efficiency import qualifying_labor_rows
 from utils.validation import LoadResult, to_hours
+
+
+def test_source_warnings_distinguish_missing_and_nonmatching_folders(tmp_path):
+    spec = SOURCES["fiix"]
+    settings = {"fiix_source_dir": "", "fiix_file_patterns": ["*/*.csv"]}
+    assert "not configured" in source_scan_warning(spec, settings)
+
+    settings["fiix_source_dir"] = str(tmp_path / "missing")
+    assert "not found" in source_scan_warning(spec, settings)
+
+    settings["fiix_source_dir"] = str(tmp_path)
+    (tmp_path / "FiixCW49.csv").write_text("data")
+    assert "No files match" in source_scan_warning(spec, settings)
+
+    settings["fiix_file_patterns"] = ["*.csv", "*/*.csv"]
+    assert source_scan_warning(spec, settings) is None
+
+
+def test_source_warning_reports_inaccessible_folder(tmp_path, monkeypatch):
+    def deny_access(_path):
+        raise PermissionError("access denied")
+
+    monkeypatch.setattr("ingestion.file_manager.os.scandir", deny_access)
+    settings = {"fiix_source_dir": str(tmp_path), "fiix_file_patterns": ["*.csv"]}
+    assert "access denied" in source_scan_warning(SOURCES["fiix"], settings)
+
+
+def test_parent_folder_finds_reports_across_year_rollover(tmp_path):
+    for year in ("2026", "2027"):
+        folder = tmp_path / year
+        folder.mkdir()
+        (folder / f"Fiix{year}CW01.csv").write_text("data")
+
+    settings = {"fiix_source_dir": str(tmp_path), "fiix_file_patterns": ["*.csv", "*/*.csv"]}
+    assert {path.parent.name for path in scan_source_files(SOURCES["fiix"], settings)} == {"2026", "2027"}
+    assert source_scan_warning(SOURCES["fiix"], settings) is None
+
+
+def test_source_warnings_are_visible_in_sidebar(tmp_path, monkeypatch):
+    from streamlit.testing.v1 import AppTest
+    import ui.auto_refresh as refresh_ui
+
+    monkeypatch.setattr(refresh_ui, "get_app_settings", lambda _engine: {"auto_refresh_minutes": 0})
+    monkeypatch.setattr(refresh_ui, "get_data_version", lambda _engine: 0)
+    app = AppTest.from_string(
+        "import streamlit as st\n"
+        "from ui.auto_refresh import auto_refresh\n"
+        "with st.sidebar:\n"
+        "    auto_refresh(None, st.session_state['settings'], 0)\n"
+    )
+    app.session_state["settings"] = {
+        "fiix_source_dir": str(tmp_path),
+        "fiix_file_patterns": ["*.csv"],
+        "ignition_source_dir": "",
+        "dayforce_source_dir": str(tmp_path / "missing"),
+    }
+
+    app.run()
+
+    assert not app.exception
+    warnings = [item.value for item in app.sidebar.warning]
+    assert any("Fiix: No files match" in item for item in warnings)
+    assert any("Ignition: source folder is not configured" in item for item in warnings)
+    assert any("Dayforce: source folder not found" in item for item in warnings)
+
+    (tmp_path / "FiixCW49.csv").write_text("data")
+    app.run()
+    assert not any("Fiix:" in item.value for item in app.sidebar.warning)
 
 
 def test_invalid_dayforce_number_does_not_delete_saved_hours(tmp_path):
