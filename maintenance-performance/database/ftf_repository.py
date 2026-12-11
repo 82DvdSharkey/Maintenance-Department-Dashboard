@@ -20,6 +20,7 @@ from database.models import (
     FTFSourceCoverage,
 )
 from kpi.ftf_incidents import cohort_week, normalize_tl, verification_deadline
+from kpi.first_time_fix import REACTIVE_KEYWORD
 from utils.names import clean_text, name_key
 
 
@@ -37,6 +38,34 @@ def load_ftf_incidents(engine: Engine, cohort_weeks: set[int] | None = None) -> 
     return read_df(engine, sql, params,
                    ["intervention_start", "intervention_end", "return_to_service", "verification_deadline",
                     "reviewed_at", "created_at", "updated_at", "last_calculated_at"])
+
+
+def load_daily_ftf_scope(engine: Engine, department: str) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Load department-linked incidents and related incident records without scanning all incidents."""
+    scoped = """WITH RECURSIVE scoped(incident_id) AS (
+        SELECT s.incident_id FROM daily_work_orders d
+        JOIN ftf_incident_sources s ON s.source='fiix' AND s.source_key=d.wo
+        WHERE d.department=:department AND instr(lower(d.wo_type), :reactive_keyword)>0
+        UNION
+        SELECT r.related_incident_id FROM ftf_relationship_reviews r
+        JOIN scoped x ON x.incident_id=r.anchor_incident_id
+        WHERE r.decision<>'Independent failure' AND r.related_incident_id IS NOT NULL
+        UNION
+        SELECT r.anchor_incident_id FROM ftf_relationship_reviews r
+        JOIN scoped x ON x.incident_id=r.related_incident_id
+        WHERE r.decision<>'Independent failure'
+    ) """
+    params = {"department": department, "reactive_keyword": REACTIVE_KEYWORD}
+    incidents = read_df(
+        engine, scoped + """SELECT i.*, t.technician_name, 0 AS source_count
+        FROM ftf_incidents i LEFT JOIN technicians t ON t.technician_id=i.technician_id
+        WHERE i.incident_id IN (SELECT incident_id FROM scoped)""",
+        params, ["intervention_start", "intervention_end", "return_to_service", "verification_deadline",
+                 "reviewed_at", "created_at", "updated_at", "last_calculated_at"])
+    sources = read_df(
+        engine, scoped + """SELECT incident_id, source, source_key FROM ftf_incident_sources
+        WHERE incident_id IN (SELECT incident_id FROM scoped)""", params)
+    return incidents, sources
 
 
 def store_ftf_outcomes(engine: Engine, updates: list[dict]) -> None:

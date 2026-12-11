@@ -263,6 +263,63 @@ class DailyActionHistory(Base):
     __table_args__ = (Index("ix_daily_action_history_action", "action_id", "saved_at"),)
 
 
+class DailyChangeReview(Base):
+    __tablename__ = "daily_change_reviews"
+
+    review_id = Column(Integer, primary_key=True, autoincrement=True)
+    department = Column(String, nullable=False)
+    wo = Column(String, nullable=False)
+    described_change = Column(Text)
+    potential_impact = Column(Text)
+    evidence = Column(Text)
+    decision = Column(String, nullable=False)
+    approval_reference = Column(String)
+    validation_status = Column(String, nullable=False)
+    reviewer = Column(String, nullable=False)
+    source_fingerprint = Column(String, nullable=False)
+    updated_at = Column(DateTime, nullable=False)
+    __table_args__ = (UniqueConstraint("department", "wo", name="uq_daily_change_review"),)
+
+
+class DailyChangeReviewHistory(Base):
+    __tablename__ = "daily_change_review_history"
+
+    history_id = Column(Integer, primary_key=True, autoincrement=True)
+    review_id = Column(Integer, ForeignKey("daily_change_reviews.review_id"), nullable=False)
+    reviewer = Column(String, nullable=False)
+    reason = Column(Text, nullable=False)
+    before_json = Column(Text)
+    after_json = Column(Text, nullable=False)
+    saved_at = Column(DateTime, nullable=False)
+
+
+class DailyFailureReview(Base):
+    __tablename__ = "daily_failure_reviews"
+
+    review_id = Column(Integer, primary_key=True, autoincrement=True)
+    department = Column(String, nullable=False)
+    wo = Column(String, nullable=False)
+    category = Column(String, nullable=False)
+    source_fingerprint = Column(String, nullable=False)
+    reviewer = Column(String, nullable=False)
+    updated_at = Column(DateTime, nullable=False)
+    __table_args__ = (UniqueConstraint("department", "wo", name="uq_daily_failure_review"),)
+
+
+class DailyFailureAudit(Base):
+    __tablename__ = "daily_failure_audit"
+
+    audit_id = Column(Integer, primary_key=True, autoincrement=True)
+    department = Column(String, nullable=False)
+    wo = Column(String)
+    action = Column(String, nullable=False)
+    reviewer = Column(String, nullable=False)
+    reason = Column(Text, nullable=False)
+    before_json = Column(Text)
+    after_json = Column(Text, nullable=False)
+    created_at = Column(DateTime, nullable=False)
+
+
 class DailyManualShiftAvailability(Base):
     """Manually entered availability per department, report date and shift; used where FLD lacks shift data."""
 

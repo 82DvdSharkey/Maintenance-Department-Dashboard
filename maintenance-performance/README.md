@@ -334,6 +334,53 @@ implicitly.
   the report day. The PDF reflects the selected department, date, shift and parent asset.
   Browser **Print → Save as PDF** still produces the full page.
 
+### Recurring failures and process-change reviews
+
+The daily dashboard includes two additional local summaries and adds them to the PDF. Both summaries use only
+Fiix rows whose work-order type contains `Reactive`, case-insensitively; descriptions cannot make a non-reactive
+or untyped work order qualify. Duplicate labor rows are grouped by work-order number. Neither summary changes the
+existing availability, technician, shift or FTF calculations.
+
+- **Recurring Failure Summary** uses reviewed FTF incidents and their recorded relationships. Department scope
+  requires a linked Fiix work order and an exact individual TL match in the daily imports; unmapped or undated
+  incidents cannot be fully represented. A parent asset is never substituted for a TL. Confirmed follow-up
+  incident IDs are counted once, including `Recurrence outside verification window` and collapsing records
+  explicitly reviewed as the same initial intervention or backed by the same reactive work order. A related
+  incident needs a qualifying reactive work order; an Ignition-only event is not counted. Candidate matches and unresolved reviews are separate
+  from confirmed repeats. The 7- and 30-day calendar windows include the selected date; the alert inputs default
+  to 2 and 3 confirmed repeats and can be changed for the current session. Zero is not evidence that source
+  coverage is complete. Stored FTF outcomes are shown as recorded. Corrective-action status is not inferred;
+  open actions from the parent-asset tracker are contextual, not proven links to an incident.
+- **Reactive Failure Intelligence** uses local, editable symptom keywords, equipment terms and a text-similarity
+  threshold. It groups only by the normalized individual TL and never substitutes parent assets. Each work order
+  appears once; blank or conflicting TLs are listed separately, and missing creation dates cannot enter a window.
+  The report uses the Fiix creation date as the reported occurrence date and current imported text, not a historical
+  reconstruction. Similar work orders trigger a potential repeat at 2 in 7 days or potential chronic pattern at
+  3 in 30 days by default; the dashboard alert controls can adjust these thresholds. These are **work-order counts,
+  not confirmed incident counts**: multiple WOs may describe one event, and all suggested patterns require review.
+  The separate FTF summary retains confirmed incident relationships. Completion notes are displayed as possible
+  corrective-action evidence, not automatically verified actions.
+- Supervisors can edit the department's JSON classification rules and correct individual failure categories in
+  **Edit failure rules and review categories**. Rules include category keywords, equipment terminology and a
+  similarity threshold between 0 and 1. Changes require a reviewer and reason and are audit-logged; a changed source
+  record makes its prior category review stale. The application password, if configured, protects these writes.
+  Reviewer names are self-reported. Restart the application to initialize the new local review tables after installing
+  this version; no model, external service, or new server software is required.
+- **Process Change & Deviation Summary** groups daily Fiix labor rows by work order and analyzes task descriptions
+  and completion notes locally using keyword rules. Work orders may have several suggested classifications; a text
+  match is not proof of a change or an approval. It shows work completed during the last 30 calendar days and
+  currently open imported work, including open records without a creation date. Work-order status and reviews
+  are current snapshots, not historical reconstructions. Source exports must contain open work for it to appear.
+  Reviewers record their decision, evidence, impact, approval reference and validation status; a reviewer and reason
+  are required and every save is audited. Confirmed changes require a description and evidence; an approved
+  deviation also requires an approval reference. Reviewer names and approval references are self-reported, not
+  independently verified. If source evidence changes, the prior review is marked outdated until reviewed again.
+
+Both sections follow department and parent-asset selection, but are not filtered by shift. Reviews and outcomes are
+current records even when viewing an earlier report date. Their PDF pages include all displayed rows, and review
+history is available in the process-change review panel. Text analysis does not contact an external service or write
+to Fiix, Ignition or production source folders.
+
 ### Business rules to confirm with actual daily exports
 
 - Exact FLD table headers, worksheet/table placement, report-date convention, availability format and whether

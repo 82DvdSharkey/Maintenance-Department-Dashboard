@@ -2,14 +2,16 @@
 from __future__ import annotations
 
 from datetime import date, datetime, time, timedelta
+import json
 import re
 
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from database import daily_repository
+from database import daily_repository, ftf_repository
 from database.database import get_app_settings, read_df
+from database.page_access import page_operation_access
 from ingestion.daily_reports import (
     DEPARTMENTS,
     assign_shift,
@@ -17,6 +19,11 @@ from ingestion.daily_reports import (
     save_daily_actions,
 )
 from reporting.daily_dashboard_pdf import DailyDashboardPdf, build_daily_dashboard_pdf
+from kpi.daily_change_analysis import classify_work_orders
+from kpi.recurring_failures import build_recurring_watchlist
+from kpi.reactive_failure_intelligence import (
+    DEFAULT_RULES, classify_reactive_failures, summarize_reactive_failures, validate_rules,
+)
 
 NO_MATCH = "No matching maintenance activity found for this period."
 
@@ -825,6 +832,125 @@ def _file_slug(value: str) -> str:
     return re.sub(r"[^A-Za-z0-9]+", "_", value).strip("_")
 
 
+def _process_change_table(orders: pd.DataFrame, reviews: pd.DataFrame) -> pd.DataFrame:
+    classified = classify_work_orders(orders)
+    if classified.empty:
+        return classified
+    fields = {"described_change": "Described change", "potential_impact": "Potential impact",
+              "evidence": "Review evidence", "decision": "Reviewer decision",
+              "approval_reference": "Approval reference", "validation_status": "Validation status",
+              "reviewer": "Reviewer", "source_fingerprint": "Reviewed source fingerprint"}
+    if not reviews.empty:
+        classified = classified.merge(reviews[["wo", *fields]].rename(columns={"wo": "WO", **fields}),
+                                      on="WO", how="left")
+    else:
+        for column in fields.values():
+            classified[column] = None
+    classified["Reviewer decision"] = classified["Reviewer decision"].fillna("Suspected / not reviewed")
+    classified["Validation status"] = classified["Validation status"].fillna("Not assessed")
+    stale = classified["Reviewed source fingerprint"].notna() & (
+        classified["Reviewed source fingerprint"] != classified["Source fingerprint"])
+    classified.loc[stale, "Reviewer decision"] = (
+        "Outdated review; previously " + classified.loc[stale, "Reviewer decision"] + " (re-review required)")
+    classified.loc[stale, "Validation status"] = "Outdated review"
+    return classified
+
+
+def _render_process_review(engine, department: str, table: pd.DataFrame, reviews: pd.DataFrame) -> None:
+    if table.empty:
+        return
+    with st.expander("Review a work order"):
+        wo = st.selectbox("Work order to review", table["WO"].tolist(), key="daily_change_wo")
+        selected = table[table["WO"] == wo].iloc[0]
+        previous = reviews[reviews["wo"] == wo]
+        saved = previous.iloc[0].to_dict() if not previous.empty else {}
+        decisions = ["Suspected", "Confirmed change", "Approved deviation", "Not a change"]
+        statuses = ["Not assessed", "Pending", "Validated", "Failed"]
+        with st.form("daily_change_review"):
+            st.caption("Local text matching is a suggestion, not proof of a change, deviation or approval. "
+                       "Reviewer names and approval references are self-reported and are not independently verified.")
+            st.text_area("Source evidence", _text(selected["Supporting evidence"]), disabled=True)
+            described = st.text_area("Described change", _text(saved.get("described_change")))
+            impact = st.text_area("Potential impact", _text(saved.get("potential_impact")))
+            evidence = st.text_area("Supporting review evidence", _text(saved.get("evidence")))
+            decision = st.selectbox("Reviewer decision", decisions,
+                                    index=decisions.index(saved.get("decision")) if saved.get("decision") in decisions else 0)
+            approval = st.text_input("Approval reference", _text(saved.get("approval_reference")))
+            validation = st.selectbox("Validation status", statuses,
+                                      index=statuses.index(saved.get("validation_status")) if saved.get("validation_status") in statuses else 0)
+            reviewer = st.text_input("Reviewer name", _text(saved.get("reviewer")))
+            reason = st.text_input("Reason for review or correction")
+            save = st.form_submit_button("Save process-change review")
+        if save:
+            try:
+                daily_repository.save_change_review(engine, department, wo, {
+                    "described_change": described, "potential_impact": impact, "evidence": evidence,
+                    "decision": decision, "approval_reference": approval, "validation_status": validation,
+                    "source_fingerprint": selected["Source fingerprint"],
+                }, reviewer, reason)
+                st.rerun()
+            except ValueError as exc:
+                st.error(str(exc))
+        history = read_df(engine, """SELECT h.saved_at, h.reviewer, h.reason, h.before_json, h.after_json
+            FROM daily_change_review_history h JOIN daily_change_reviews r ON r.review_id=h.review_id
+            WHERE r.department=:department AND r.wo=:wo ORDER BY h.history_id DESC""",
+                          {"department": department, "wo": wo}, parse_dates=["saved_at"])
+        if not history.empty:
+            st.markdown("**Review history**")
+            st.dataframe(history, hide_index=True, use_container_width=True)
+
+
+def _render_failure_review(ctx, department: str, classified: pd.DataFrame, rules: dict,
+                           schema_ready: bool) -> None:
+    if not schema_ready:
+        st.warning("Failure review tables are not initialized. Restart the application to initialize them; "
+                   "rule editing and category reviews are unavailable until then.")
+        return
+    if not getattr(ctx, "is_admin", False):
+        return
+    with st.expander("Edit failure rules and review categories"):
+        st.caption("Rules are local to this department. Reviewer names are self-reported; use the protected "
+                   "Administration access when a password is configured.")
+        with st.form("failure_rules_form"):
+            rule_text = st.text_area("Classification rules (JSON)", json.dumps(rules, indent=2), height=220)
+            rule_reviewer = st.text_input("Rules reviewer")
+            rule_reason = st.text_input("Reason for rules change")
+            save_rules = st.form_submit_button("Save classification rules")
+        if save_rules:
+            try:
+                updated = validate_rules(json.loads(rule_text))
+                with page_operation_access(ctx.engine, st.session_state, ctx.is_admin):
+                    daily_repository.save_failure_rules(ctx.engine, department, updated, rule_reviewer, rule_reason)
+                st.rerun()
+            except (ValueError, PermissionError) as exc:
+                st.error(str(exc))
+        if not classified.empty:
+            wo = st.selectbox("Failure work order", classified["WO"].tolist(), key="failure_review_wo")
+            row = classified[classified["WO"] == wo].iloc[0]
+            st.caption(f"Source symptoms: {_text(row['Symptoms']) or 'Not recorded'}")
+            categories = [*rules["categories"], "Not a failure"]
+            selected = row["Category"] if row["Category"] in categories else categories[0]
+            with st.form("failure_category_form"):
+                category = st.selectbox("Corrected failure category", categories, index=categories.index(selected))
+                reviewer = st.text_input("Failure reviewer")
+                reason = st.text_input("Reason for category review")
+                save = st.form_submit_button("Save failure category")
+            if save:
+                try:
+                    with page_operation_access(ctx.engine, st.session_state, ctx.is_admin):
+                        daily_repository.save_failure_review(
+                            ctx.engine, department, wo, category, row["Source fingerprint"], reviewer, reason, rules)
+                    st.rerun()
+                except (ValueError, PermissionError) as exc:
+                    st.error(str(exc))
+        history = read_df(ctx.engine, """SELECT wo, action, reviewer, reason, before_json, after_json, created_at
+            FROM daily_failure_audit WHERE department=:department ORDER BY audit_id DESC LIMIT 50""",
+                          {"department": department}, parse_dates=["created_at"])
+        if not history.empty:
+            st.markdown("**Recent failure review history**")
+            st.dataframe(history, hide_index=True, use_container_width=True)
+
+
 def _render_action_tracker(
     ctx,
     department: str,
@@ -1047,11 +1173,14 @@ def render(ctx) -> None:
     raw_calls = daily_repository.load_daily_calls(ctx.engine, department, trend_start - timedelta(days=1), report_day)
     orders = _add_reporting_fields(raw_orders, "date_completed", day_start, shift_windows)
     calls = _add_reporting_fields(raw_calls, "call_time", day_start, shift_windows)
-    orders = orders[orders["report_date"].map(lambda value: value is not None and trend_start <= value <= report_day)]
-    calls = calls[calls["report_date"].map(lambda value: value is not None and trend_start <= value <= report_day)]
+    orders = orders.loc[orders["report_date"].map(
+        lambda value: value is not None and trend_start <= value <= report_day).astype(bool)]
+    calls = calls.loc[calls["report_date"].map(
+        lambda value: value is not None and trend_start <= value <= report_day).astype(bool)]
     orders["category"] = orders["wo_type"].map(lambda value: _work_order_category(
         value, reactive_prefixes, pm_terms))
-    orders = orders[orders["wo_type"].map(lambda value: _is_designated(value, reactive_prefixes, pm_terms))]
+    orders = orders.loc[orders["wo_type"].map(
+        lambda value: _is_designated(value, reactive_prefixes, pm_terms)).astype(bool)]
     if parent != "All parent assets":
         orders = orders[orders["parent_asset"].map(_norm) == _norm(parent)]
         calls = calls[calls["area_name"].map(_area_key).isin(_mapped_area_keys(mappings, parent))]
@@ -1208,8 +1337,8 @@ def render(ctx) -> None:
     hist_orders = _filter_shift(_in_window(hist_orders, "report_date", history_start, report_day), shift)
     hist_orders = hist_orders.assign(category=hist_orders["wo_type"].map(
         lambda value: _work_order_category(value, reactive_prefixes, pm_terms)))
-    hist_orders = hist_orders[hist_orders["wo_type"].map(
-        lambda value: _is_designated(value, reactive_prefixes, pm_terms))]
+    hist_orders = hist_orders.loc[hist_orders["wo_type"].map(
+        lambda value: _is_designated(value, reactive_prefixes, pm_terms)).astype(bool)]
     hist_calls = _add_reporting_fields(
         daily_repository.load_daily_calls(ctx.engine, department, history_start - timedelta(days=1), report_day),
         "call_time", day_start, shift_windows)
@@ -1224,6 +1353,45 @@ def render(ctx) -> None:
         trend_start, report_day)
     trend_colors = _asset_trend_colors(
         asset_names, mappings, hist_metrics, hist_downtime, hist_orders, hist_calls, trend_start, report_day)
+
+    st.subheader("Recurrence alert thresholds")
+    threshold_cols = st.columns(2)
+    threshold_7 = threshold_cols[0].number_input("Confirmed repeats in 7 days", min_value=1, value=2, step=1,
+                                                key="daily_recurrence_threshold_7")
+    threshold_30 = threshold_cols[1].number_input("Confirmed repeats in 30 days", min_value=1, value=3, step=1,
+                                                 key="daily_recurrence_threshold_30")
+    st.caption("These thresholds also control potential work-order patterns below; those counts are not confirmed incidents.")
+    identity_orders = read_df(ctx.engine, "SELECT DISTINCT wo, tl, parent_asset, wo_type FROM daily_work_orders "
+                              "WHERE department=:department", {"department": department})
+    incidents, incident_sources = ftf_repository.load_daily_ftf_scope(ctx.engine, department)
+    recurring = build_recurring_watchlist(
+        incidents, incident_sources,
+        ftf_repository.load_ftf_relationships(ctx.engine), identity_orders, actions_all, report_day,
+        int(threshold_7), int(threshold_30))
+    review_orders = daily_repository.load_daily_review_orders(
+        ctx.engine, department, report_day - timedelta(days=29), report_day)
+    reviews = daily_repository.load_change_reviews(ctx.engine, department)
+    process_changes = _process_change_table(review_orders, reviews)
+    failure_rules = validate_rules(settings.get(f"daily_failure_rules_{department}", DEFAULT_RULES))
+    schema_ready = daily_repository.failure_schema_available(ctx.engine)
+    failure_reviews = (daily_repository.load_failure_reviews(ctx.engine, department) if schema_ready
+                       else pd.DataFrame())
+    failure_orders = daily_repository.load_failure_orders(
+        ctx.engine, department, report_day - timedelta(days=29), report_day)
+    failure_details = classify_reactive_failures(failure_orders, failure_rules, failure_reviews)
+    if parent != "All parent assets":
+        recurring = recurring.loc[recurring["Parent asset"].map(
+            lambda value: _norm(parent) in {_norm(part) for part in _text(value).split(";")}).astype(bool)]
+        process_changes = process_changes.loc[process_changes["Parent asset"].map(
+            lambda value: _norm(parent) in {_norm(part) for part in _text(value).split(";")}).astype(bool)]
+        parent_work_orders = set(failure_orders.loc[
+            failure_orders["parent_asset"].map(lambda value: _norm(value) == _norm(parent)), "wo"].astype(str))
+        failure_details = failure_details[failure_details["WO"].isin(parent_work_orders)]
+    failure_patterns = summarize_reactive_failures(
+        failure_details, report_day, float(failure_rules["similarity_threshold"]),
+        int(threshold_7), int(threshold_30))
+    unmapped_failures = failure_details[failure_details["TL key"].isna()][
+        ["WO", "Symptoms", "Completion notes", "Created", "Review status"]]
 
     st.header(f"{department} Maintenance Call Dashboard")
     _render_pdf_export(DailyDashboardPdf(
@@ -1247,8 +1415,45 @@ def render(ctx) -> None:
         actions=(actions if parent == "All parent assets" or actions.empty
                  else actions[actions["parent_asset"].map(_norm) == _norm(parent)]),
         notes=pdf_notes,
+        recurring_failures=recurring,
+        process_changes=process_changes.drop(columns=["Source fingerprint", "Reviewed source fingerprint"], errors="ignore"),
+        recurrence_thresholds=(int(threshold_7), int(threshold_30)),
+        failure_intelligence=failure_patterns,
+        failure_unmapped=unmapped_failures,
     ))
     _shift_availability_tiles(shift_values, target, green_target, availability_colors)
+
+    st.subheader("Recurring Failure Summary")
+    st.caption("Only Fiix work orders whose type contains Reactive (case-insensitive) are included. "
+               "Calendar-day windows include the selected date. Confirmed counts use distinct linked incidents, "
+               "deduplicated by work order; suspected matches require review. Incidents require an exact "
+               "individual TL. Parent actions are contextual, not incident-linked. Outcomes and reviews "
+               "are the current snapshot, not historical reconstructions. Undated incidents cannot be counted; "
+               "zero does not establish complete source coverage. Review unlinked incidents on the First-Time Fix "
+               "dashboard. This section is not filtered by shift.")
+    st.dataframe(recurring, hide_index=True, use_container_width=True)
+    st.subheader("Reactive Failure Intelligence")
+    st.caption("Local keyword and text-similarity suggestions use exact individual TLs and work-order creation dates. "
+               "Counts are distinct work orders, not confirmed incident counts: separate WOs may represent one event. "
+               "All repeat/chronic signals need review; confirmed incident relationships remain in the FTF summary above. "
+               "Text and reviews are the current snapshot, not historical reconstructions. "
+               "No local model or external AI service is used. This section is not filtered by shift.")
+    st.dataframe(failure_patterns, hide_index=True, use_container_width=True)
+    with st.expander("Failure classifications and work needing review"):
+        st.dataframe(failure_details.drop(columns=["TL key", "Source fingerprint", "Signature"]),
+                     hide_index=True, use_container_width=True)
+    with st.expander("Unmapped or conflicting TL assets"):
+        st.caption("Work orders with a blank or conflicting individual TL are excluded from recurrence grouping.")
+        st.dataframe(unmapped_failures, hide_index=True, use_container_width=True)
+    _render_failure_review(ctx, department, failure_details, failure_rules, schema_ready)
+    st.subheader("Process Change & Deviation Summary")
+    st.caption("Only Fiix work orders whose type contains Reactive (case-insensitive) are included, grouped by "
+               "work order number. Completed work in the last 30 calendar days and currently open work are shown. Text matches are "
+               "local suggestions, not confirmed changes or approvals; missing values are not inferred. "
+               "Open status and reviews reflect the current snapshot. This section is not filtered by shift.")
+    st.dataframe(process_changes.drop(columns=["Source fingerprint", "Reviewed source fingerprint"], errors="ignore"),
+                 hide_index=True, use_container_width=True)
+    _render_process_review(ctx.engine, department, process_changes, reviews)
 
     chart_left, chart_right = st.columns(2)
     with chart_left:

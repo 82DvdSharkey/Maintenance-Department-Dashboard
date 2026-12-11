@@ -18,6 +18,10 @@ def reactive_wo_types(wo_types) -> list[str]:
     return [t for t in wo_types if isinstance(t, str) and REACTIVE_KEYWORD in t.casefold()]
 
 
+def reactive_wo_mask(wo_types: pd.Series) -> pd.Series:
+    return wo_types.isin(reactive_wo_types(wo_types.unique()))
+
+
 @dataclass
 class FTFConfig:
     qualifying_types: list[str] = field(default_factory=list)

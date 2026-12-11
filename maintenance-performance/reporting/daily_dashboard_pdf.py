@@ -58,17 +58,24 @@ class DailyDashboardPdf:
     trend_colors: pd.DataFrame = field(default_factory=pd.DataFrame)
     actions: pd.DataFrame = field(default_factory=pd.DataFrame)
     notes: list[str] = field(default_factory=list)
+    recurring_failures: pd.DataFrame | None = None
+    process_changes: pd.DataFrame | None = None
+    recurrence_thresholds: tuple[int, int] | None = None
+    failure_intelligence: pd.DataFrame | None = None
+    failure_unmapped: pd.DataFrame | None = None
 
     def fingerprint(self) -> str:
         """Stable digest of everything the PDF shows, used to detect stale cached exports."""
         digest = hashlib.sha256()
         scalars = (self.department, self.report_day, self.shift, self.parent, self.availability, self.target,
                    self.green_target, self.status_colors, self.category_colors, self.top_assets, self.trend_window,
-                   self.notes)
+                   self.notes, self.recurrence_thresholds)
         digest.update(repr(scalars).encode("utf-8"))
         for frame in (self.shift_counts, self.lines, self.reactive, self.trend_table, self.trend_colors,
                       self.actions):
             digest.update(frame.to_csv().encode("utf-8"))
+        for frame in (self.recurring_failures, self.process_changes, self.failure_intelligence, self.failure_unmapped):
+            digest.update(b"not included" if frame is None else frame.to_csv().encode("utf-8"))
         return digest.hexdigest()
 
 
@@ -94,7 +101,47 @@ def _figures(data: DailyDashboardPdf) -> list[Figure]:
         _reactive_chart(dashboard.add_axes([column + REACTIVE_AXES_LEFT_OFFSET, 0.12, REACTIVE_AXES_WIDTH, 0.14]),
                         data, index)
     _footer(dashboard, data, show_notes=True)
-    return [dashboard, _trend_page(data)]
+    figures = [dashboard, _trend_page(data)]
+    for title, table in (("Recurring Failure Summary", data.recurring_failures),
+                         ("Reactive Failure Intelligence", data.failure_intelligence),
+                         ("Unmapped Failure Assets", data.failure_unmapped),
+                         ("Process Change & Deviation Summary", data.process_changes)):
+        if table is not None:
+            figures.extend(_summary_pages(data, title, table))
+    return figures
+
+
+def _summary_pages(data: DailyDashboardPdf, title: str, table: pd.DataFrame) -> list[Figure]:
+    lines = []
+    if table.empty:
+        lines.append("No matching records are available.")
+    for number, (_, row) in enumerate(table.iterrows(), start=1):
+        lines.append(f"Record {number}")
+        for column in table.columns:
+            value = _cell(row[column], text=True)
+            lines.extend(textwrap.wrap(f"{column}: {value}", width=115, replace_whitespace=True) or [f"{column}:"])
+        lines.append("")
+    pages = []
+    for start in range(0, len(lines), 43):
+        figure = Figure(figsize=(11, 8.5))
+        figure.text(0.04, 0.94, f"{data.department} {title}", fontsize=16, fontweight="bold", va="center")
+        if title == "Recurring Failure Summary":
+            thresholds = (f"Alert thresholds: {data.recurrence_thresholds[0]} in 7 days / "
+                          f"{data.recurrence_thresholds[1]} in 30 days. ") if data.recurrence_thresholds else ""
+            note = (thresholds + "Reactive WOs only; windows include report date; undated and unmapped incidents are omitted. "
+                    "Zero does not establish coverage.")
+        elif title in {"Reactive Failure Intelligence", "Unmapped Failure Assets"}:
+            note = ("Reactive WOs only; local rule suggestions use WO creation dates and require incident review. "
+                    "WO counts are not confirmed incident counts.")
+        else:
+            note = "Reactive WOs only: completed in the last 30 calendar days and currently open work; suggestions require review."
+        figure.text(0.04, 0.90, note, fontsize=7, color="#444b52")
+        figure.text(0.04, 0.88, "Current snapshot; not filtered by shift. Suspected items are not confirmed or approved.",
+                    fontsize=7, color="#444b52")
+        figure.text(0.04, 0.85, "\n".join(lines[start:start + 43]), fontsize=8, va="top", linespacing=1.2)
+        _footer(figure, data, show_notes=False)
+        pages.append(figure)
+    return pages
 
 
 def _header(figure: Figure, data: DailyDashboardPdf) -> None:
